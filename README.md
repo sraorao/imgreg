@@ -29,7 +29,7 @@ The workflow follows the H&E registration tab of the PALMS viewer:
 Requires conda or mamba (for example [Miniforge](https://github.com/conda-forge/miniforge)).
 
 ```bash
-git clone <this repo> && cd image_registration_tool
+git clone https://github.com/sraorao/imgreg.git && cd imgreg
 bash scripts/install.sh          # creates the `imgreg` env; add --dev for pytest,
                                  # --name NAME for a different env name
 conda activate imgreg

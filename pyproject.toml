@@ -32,6 +32,11 @@ dependencies = [
     "dask==2026.7.1",
 ]
 
+[project.urls]
+Homepage = "https://github.com/sraorao/imgreg"
+Repository = "https://github.com/sraorao/imgreg"
+Issues = "https://github.com/sraorao/imgreg/issues"
+
 [project.optional-dependencies]
 test = ["pytest==9.1.1"]
 

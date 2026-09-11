@@ -11,6 +11,12 @@ All notable changes to this project are documented here.
   registration as affine JSON + (x, y) CSV.
 - Widget: minimum dock width and middle-elided file names, so long slide names
   and buttons are no longer truncated.
+- Published at https://github.com/sraorao/imgreg: README clone command and
+  `[project.urls]` point there.
+- The real-CZI tests take their sample files from `IMGREG_TEST_CZI_MULTICHANNEL`
+  and `IMGREG_TEST_CZI_SLIDE` instead of hard-coded local paths, and assert
+  properties any such file has (the level read must still match czifile
+  pixel for pixel).
 
 ### Fixed
 - Registered-image export of channel-first (C, Y, X) images held every rendered
