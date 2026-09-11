@@ -1,0 +1,10 @@
+# Development overlay: the test runner. Not needed to use the tool.
+#
+#     conda env update -n imgreg -f environment-dev.yml
+#     # or: bash scripts/install.sh --dev
+name: imgreg
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - pytest=9.1.1

@@ -1,0 +1,43 @@
+# Runtime environment for imgreg. Every direct dependency is pinned exactly so a
+# fresh install today and one next year resolve to the same stack.
+#
+#     bash scripts/install.sh            # does all of the below
+#
+#     conda env create -f environment.yml
+#     conda env update -n imgreg -f environment-linux.yml   # Linux/WSL only
+#     conda run -n imgreg pip install --no-deps -e .
+#
+# The pins are the combination the PALMS viewer already runs on (napari 0.8.0,
+# PyQt6 6.8.1, numpy 2.5, OpenCV 5 headless), plus czifile for CZI. Notes:
+#
+# - pyqt6 6.8.1, not 6.11.0: napari excludes Qt 6.11.0/6.11.1 for a known bug.
+# - py-opencv *headless*: the GUI build drags in a second Qt binding, which
+#   qtpy may then pick instead of PyQt6.
+# - imagecodecs 2026.8.16: czifile 2026.8.16 requires at least that version, and
+#   tifffile needs it to decode JPEG / JPEG2000 tiles in SVS and OME-TIFF files.
+# - zarr: tifffile's lazy `aszarr()` reader needs it; dask comes with napari but
+#   is used directly, so it is declared.
+#
+# Keep this file and the `dependencies` list in pyproject.toml in step;
+# tests/test_pins.py fails if they drift apart.
+name: imgreg
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.12.14
+  - napari=0.8.0
+  - pyqt6=6.8.1
+  - qtpy=2.4.3
+  - magicgui=0.10.2
+  - superqt=0.8.2
+  - numpy=2.5.2
+  - scipy=1.18.0
+  - scikit-image=0.26.0
+  - py-opencv=5.0.0=headless*
+  - tifffile=2026.3.3
+  - imagecodecs=2026.8.16
+  - czifile=2026.8.16
+  - zarr=3.1.6
+  - dask-core=2026.7.1
+  - pip

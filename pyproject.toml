@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling==1.32.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "imgreg"
+version = "0.1.0"
+description = "A small napari tool to register two or more microscopy images (TIFF, OME-TIFF, SVS, CZI): coarse align, nuclei-based fine align, and landmarks"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { file = "LICENSE" }
+authors = [{ name = "Srinivasa Rao Rao" }]
+keywords = ["image-registration", "napari", "histology", "microscopy", "ome-tiff", "svs", "czi"]
+# The supported install is the conda env (environment.yml), with this package
+# added by `pip install --no-deps -e .` so pip never replaces a conda binary.
+# These pins mirror environment.yml exactly (tests/test_pins.py checks it) so a
+# pip-only install resolves the same versions. Names are the PyPI spellings.
+dependencies = [
+    "napari==0.8.0",
+    "PyQt6==6.8.1",
+    "qtpy==2.4.3",
+    "magicgui==0.10.2",
+    "superqt==0.8.2",
+    "numpy==2.5.2",
+    "scipy==1.18.0",
+    "scikit-image==0.26.0",
+    "opencv-python-headless==5.0.0",
+    "tifffile==2026.3.3",
+    "imagecodecs==2026.8.16",
+    "czifile==2026.8.16",
+    "zarr==3.1.6",
+    "dask==2026.7.1",
+]
+
+[project.optional-dependencies]
+test = ["pytest==9.1.1"]
+
+[project.scripts]
+imgreg = "imgreg.app:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/imgreg"]

@@ -1,0 +1,17 @@
+# Linux-only overlay, applied ON TOP of environment.yml (scripts/install.sh does
+# this automatically when `uname -s` is Linux):
+#
+#     conda env update -n imgreg -f environment-linux.yml
+#
+# Why: libglx-devel ships $CONDA_PREFIX/lib/libGLX.so, the *unversioned* name.
+# PyOpenGL tries that name first; without it, it loads the host's libGLX.so and
+# two glvnd builds end up in one process. Qt6 then aborts at startup (SIGABRT, no
+# traceback), typically on remote X displays. Measured and documented in PALMS
+# (docs/pyqt6-migration.md). It has no macOS build, which is why it is not in
+# environment.yml.
+name: imgreg
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - libglx-devel=1.7.0

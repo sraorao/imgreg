@@ -1,0 +1,45 @@
+# Changelog
+
+All notable changes to this project are documented here.
+
+## [Unreleased]
+
+### Added
+- Project scaffold: pinned conda environment (`environment.yml`), Linux overlay
+  (`environment-linux.yml`, libglx-devel for the Qt6/GLX startup abort), dev
+  overlay (`environment-dev.yml`, pytest), `pyproject.toml`, and
+  `scripts/install.sh`.
+- `imgreg.registration`: flips, coarse alignment (global scale/rotation/mirror
+  search over blurred nuclear density), and landmark fits (similarity or full
+  affine). Adapted from PALMS `palms.utils.registration` and generalised from
+  H&E→Xenium to any reference/moving pair, brightfield or fluorescence.
+  `coarse_inputs()` exposes exactly what the search is given.
+- `imgreg.nuclei`: fine alignment from nuclei detected in *both* images
+  (haematoxylin peaks for brightfield, nuclear-stain peaks for fluorescence),
+  PALMS's scale/rotation bracket + annealed soft-assignment fit, and a new
+  fluorescence nucleus detector. Tile detection runs on a thread pool.
+- `imgreg.io`: lazy pyramids from TIFF / OME-TIFF / SVS / NDPI (tifffile) and
+  CZI (czifile, level-0 ROI reads per dask block); pixel size from OME-XML, SVS
+  `MPP =`, sane TIFF resolution tags or CZI scaling; channel names; synthesised
+  levels for flat files; extra axes reduced to their first index.
+- `imgreg.export`: landmark JSON (PALMS files load too), affine JSON + (x, y)
+  CSV (10x `he_imagealignment.csv` style) + µm-space affine, session save/restore
+  with relative paths, and tiled pyramidal OME-TIFF export of registered images.
+- `imgreg.widget` / `imgreg.app`: napari dock widget mirroring the PALMS H&E
+  tab: image list with reference, per-image scene/modality/channel/pixel size,
+  flips, opacity, Coarse / Fine (nuclei) / Reset, landmarks with numbered pairs
+  and residuals, Drag to adjust (napari transform mode), save/load and export.
+  `imgreg [images...] [--session FILE]` launches it.
+- `scripts/smoke_real_pair.py`: headless coarse + fine on a real pair, scored
+  against an independent (x, y) CSV transform.
+- Tests: synthetic registration/nuclei/io/export tests (ported from PALMS where
+  they exist), real-CZI tests when the sample files are present, a GUI workflow
+  test on a hidden napari viewer, and a pin-consistency test.
+
+### Fixed (during development)
+- CZI pyramid levels were read one pixel off: a level's grid starts at its own
+  bbox origin times the nominal factor, not the level-0 origin over the measured
+  size ratio.
+- OpenCV is set single-threaded once at import: its 40-thread pool made the
+  coarse search ~10x slower on small fields, and toggling the pool size from
+  napari worker threads preceded intermittent native aborts.

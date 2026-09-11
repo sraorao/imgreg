@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+# local test images and outputs
+*.tif
+*.tiff
+*.svs
+*.czi
+*_landmarks.json
+*_affine.json
+*_affine.csv
