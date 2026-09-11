@@ -226,12 +226,14 @@ def _level_downsample(src, level):
     return base_h / shape[0], base_w / shape[1]
 
 
-def _render_tile(src, combined_yx, out_scale, oy0, ox0, th, tw):
+def _render_tile(src, combined_yx, out_scale, oy0, ox0, th, tw, plane=None):
     """One output tile of the moving image resampled into the reference frame.
 
     Output-level pixel ``o`` is reference pixel ``o * out_scale``; that is raw
     moving pixel ``inv(combined) @ (o * out_scale)``; read from the coarsest
     source level that is still at least as fine as the output needs.
+
+    For a channel-first image, ``plane`` renders just that channel as (th, tw).
     """
     inv = np.linalg.inv(combined_yx)
     # Moving pixels per output pixel, to pick the source level.
@@ -257,22 +259,25 @@ def _render_tile(src, combined_yx, out_scale, oy0, ox0, th, tw):
     cy0, cx0, cy1, cx1 = max(sy0, 0), max(sx0, 0), min(sy1, lh), min(sx1, lw)
 
     ca = src.channel_axis
-    if ca is None:
-        out_shape = (th, tw)
+    if ca == 0 and plane is not None:
+        out_shape, warp_axis = (th, tw), None
+    elif ca is None:
+        out_shape, warp_axis = (th, tw), None
     elif ca == 0:
-        out_shape = (level.shape[0], th, tw)
+        out_shape, warp_axis = (level.shape[0], th, tw), 0
     else:
-        out_shape = (th, tw, level.shape[-1])
+        out_shape, warp_axis = (th, tw, level.shape[-1]), ca
     if cy0 >= cy1 or cx0 >= cx1:
         return np.zeros(out_shape, dtype=level.dtype)
     if ca == 0:
-        block = np.asarray(level[:, cy0:cy1, cx0:cx1])
+        block = np.asarray(level[plane if plane is not None else slice(None),
+                                 cy0:cy1, cx0:cx1])
     else:
         block = np.asarray(level[cy0:cy1, cx0:cx1])
     # Output tile pixel t -> level pixel, relative to the block's origin.
     tile_map = (np.array([[1, 0, -cy0], [0, 1, -cx0], [0, 0, 1]], dtype=np.float64)
                 @ to_level @ np.array([[1, 0, oy0], [0, 1, ox0], [0, 0, 1]], dtype=np.float64))
-    out = _warp_block(block, to_xy(tile_map)[:2], (th, tw), ca)
+    out = _warp_block(block, to_xy(tile_map)[:2], (th, tw), warp_axis)
     return out.reshape(out_shape)
 
 
@@ -311,18 +316,23 @@ def export_registered(path, src, combined_yx, reference_shape_yx, reference_px_u
     done = [0]
 
     def generate(scale, h, w):
-        """Tiles in TIFF order: per plane, row-major; each padded to _TILE."""
-        coords = [(oy, ox) for oy in range(0, h, _TILE) for ox in range(0, w, _TILE)]
+        """Tiles in TIFF order: per plane, row-major; each padded to _TILE.
 
-        def render(c):
+        Channel-first images are rendered one plane at a time (tifffile wants
+        every tile of plane 0, then plane 1, ...), so memory stays bounded by
+        the prefetch window whatever the slide size or channel count.
+        """
+        coords = [(oy, ox) for oy in range(0, h, _TILE) for ox in range(0, w, _TILE)]
+        planes = list(range(n_planes)) if ca == 0 else [None]
+
+        def render(c, p):
             oy, ox = c
             th, tw = min(_TILE, h - oy), min(_TILE, w - ox)
-            tile = _render_tile(src, combined_yx, scale, oy, ox, th, tw)
+            tile = _render_tile(src, combined_yx, scale, oy, ox, th, tw, plane=p)
             if (th, tw) != (_TILE, _TILE):
                 pad = [(0, 0)] * tile.ndim
-                yax = 1 if ca == 0 else 0
-                pad[yax] = (0, _TILE - th)
-                pad[yax + 1] = (0, _TILE - tw)
+                pad[0] = (0, _TILE - th)
+                pad[1] = (0, _TILE - tw)
                 tile = np.pad(tile, pad)
             return tile
 
@@ -330,36 +340,19 @@ def export_registered(path, src, combined_yx, reference_shape_yx, reference_px_u
         # bounded window so memory does not grow with the slide.
         with ThreadPoolExecutor(max_workers=workers) as pool:
             window = deque()
-            it = iter(coords)
-            for c in it:
-                window.append(pool.submit(render, c))
-                if len(window) >= 4 * workers:
-                    break
-            rendered = []
-            for c in it:
-                rendered.append(window.popleft().result())
-                window.append(pool.submit(render, c))
-                if ca == 0:
-                    continue
-                yield rendered.pop()
+            for p in planes:
+                for c in coords:
+                    window.append(pool.submit(render, c, p))
+                    if len(window) > 4 * workers:
+                        yield window.popleft().result()
+                        done[0] += 1
+                        if progress is not None:
+                            progress(done[0], total)
+            while window:
+                yield window.popleft().result()
                 done[0] += 1
                 if progress is not None:
                     progress(done[0], total)
-            while window:
-                rendered.append(window.popleft().result())
-                if ca != 0:
-                    yield rendered.pop()
-                    done[0] += 1
-                    if progress is not None:
-                        progress(done[0], total)
-        if ca == 0:
-            # Channel-first: tifffile wants every tile of plane 0, then plane 1...
-            for p in range(n_planes):
-                for tile in rendered:
-                    yield tile[p]
-                    done[0] += 1
-                    if progress is not None:
-                        progress(done[0], total)
 
     if ca is None:
         axes, photometric = "YX", "minisblack"

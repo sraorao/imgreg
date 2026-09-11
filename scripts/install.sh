@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Create (or update) the `imgreg` conda environment and install the tool into it.
 #
-#     bash scripts/install.sh          # runtime only
-#     bash scripts/install.sh --dev    # plus pytest
+#     bash scripts/install.sh                 # runtime only
+#     bash scripts/install.sh --dev           # plus pytest
+#     bash scripts/install.sh --name NAME     # a different env name
 #
 # Uses mamba when available (much faster), otherwise conda.
 set -euo pipefail
@@ -10,7 +11,14 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_NAME="imgreg"
 DEV=0
-[[ "${1:-}" == "--dev" ]] && DEV=1
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dev) DEV=1; shift ;;
+        --name) ENV_NAME="$2"; shift 2 ;;
+        -h|--help) sed -n '2,8p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        *) echo "unknown option: $1" >&2; exit 2 ;;
+    esac
+done
 
 if command -v mamba >/dev/null 2>&1; then
     CONDA=mamba
@@ -28,7 +36,7 @@ if "$CONDA" env list | awk '{print $1}' | grep -qx "$ENV_NAME"; then
     "$CONDA" env update -n "$ENV_NAME" -f "$ROOT/environment.yml"
 else
     echo ">> creating env '$ENV_NAME'"
-    "$CONDA" env create -f "$ROOT/environment.yml"
+    "$CONDA" env create -n "$ENV_NAME" -f "$ROOT/environment.yml"
 fi
 
 if [[ "$(uname -s)" == "Linux" ]]; then

@@ -30,7 +30,8 @@ Requires conda or mamba (for example [Miniforge](https://github.com/conda-forge/
 
 ```bash
 git clone <this repo> && cd image_registration_tool
-bash scripts/install.sh          # creates the `imgreg` env; add --dev for pytest
+bash scripts/install.sh          # creates the `imgreg` env; add --dev for pytest,
+                                 # --name NAME for a different env name
 conda activate imgreg
 imgreg                           # or: imgreg reference.ome.tif moving.svs more.czi
 ```

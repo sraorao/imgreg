@@ -4,6 +4,20 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Changed
+- `scripts/install.sh` takes `--name NAME` to install into a differently named
+  env (and passes it to `env create`), alongside `--dev`.
+- `scripts/smoke_real_pair.py` takes `--save-affine` to write the final
+  registration as affine JSON + (x, y) CSV.
+- Widget: minimum dock width and middle-elided file names, so long slide names
+  and buttons are no longer truncated.
+
+### Fixed
+- Registered-image export of channel-first (C, Y, X) images held every rendered
+  tile in memory until all planes were done; it now renders plane by plane
+  through the same bounded prefetch window, so memory no longer grows with
+  slide size or channel count.
+
 ### Added
 - Project scaffold: pinned conda environment (`environment.yml`), Linux overlay
   (`environment-linux.yml`, libglx-devel for the Qt6/GLX startup abort), dev
