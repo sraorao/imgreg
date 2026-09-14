@@ -146,6 +146,24 @@ def _guess_channel_axis(shape) -> int | None:
     return len(shape) - 1 if shape[-1] in (3, 4) else 0
 
 
+def _validate_pyramid(pyramid, channel_axis, notes) -> list:
+    """Return *pyramid* unchanged, or ``[pyramid[0]]`` if any sub-level fails to decode.
+
+    Probing the first small patch of each native sub-level catches corrupt tiles
+    (e.g. a JPEG tile whose data starts with 0x00 bytes) that would otherwise be
+    silently warped into the registered output with wrong pixel values.
+    """
+    for lv in pyramid[1:]:
+        try:
+            lslice = tuple(slice(0, min(s, 64)) for s in lv.shape)
+            np.asarray(lv[lslice])
+        except Exception:
+            notes.append("native sub-levels discarded (decode error); "
+                         "synthesising from base")
+            return [pyramid[0]]
+    return pyramid
+
+
 def _synthesise_levels(base, channel_axis) -> list:
     """Lazy 2x mean-pooled levels below *base* until the long side is small."""
     pyramid = [base]
@@ -285,6 +303,8 @@ def _open_tiff(path, scene=0) -> ImageSource:
         else:
             pyramid = levels
             channel_axis = _guess_channel_axis(levels[0].shape)
+        if len(pyramid) > 1:
+            pyramid = _validate_pyramid(pyramid, channel_axis, notes)
         names = _ome_channel_names(tif, scene)
         return _finish(path, pyramid, channel_axis, names, tiff_pixel_size_um(tif, scene),
                        scene, scene_names, tif, notes)
