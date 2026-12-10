@@ -148,8 +148,10 @@ def load_affine(path) -> np.ndarray:
 
 # ─── Session ─────────────────────────────────────────────────────────────────
 
-def save_session(path, reference: int, images: list[dict]):
+def save_session(path, reference: int, images: list[dict], grid: dict | None = None):
     """Write a session. Each image dict holds its path and registration state.
+
+    ``grid`` holds the grid / stain-intensity settings, if any.
 
     Paths are stored both absolute and relative to the session file, so a
     folder of images plus its session can be moved together.
@@ -166,6 +168,8 @@ def save_session(path, reference: int, images: list[dict]):
             e["relative_path"] = None
         entries.append(e)
     data = {"imgreg_session": SESSION_VERSION, "reference": int(reference), "images": entries}
+    if grid is not None:
+        data["grid"] = grid
     path.write_text(json.dumps(data, indent=2))
 
 

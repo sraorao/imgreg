@@ -18,7 +18,7 @@ from napari.qt.threading import thread_worker
 from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
-    QHBoxLayout, QLabel, QListWidget, QMessageBox, QPushButton, QScrollArea, QSlider,
+    QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea, QSlider,
     QTextEdit, QVBoxLayout, QWidget,
 )
 from superqt.utils import ensure_main_thread
@@ -26,6 +26,10 @@ from superqt.utils import ensure_main_thread
 from imgreg.export import (
     affine_record, combined_affine, export_registered, load_landmarks, load_session,
     save_affine, save_landmarks, save_session,
+)
+from imgreg.grid import (
+    DEFAULT_ANALYSIS_UM, DEFAULT_TILE_UM, default_stains, grid_tissue_mask, make_grid,
+    measure_grid, stain_options, write_csv,
 )
 from imgreg.io import FILE_FILTER, ImageSource, open_image
 from imgreg.nuclei import fine_align
@@ -36,6 +40,7 @@ from imgreg.registration import (
 
 REF_LM_COLOR = "cyan"
 MOV_LM_COLOR = "red"
+GRID_COLOR = "yellow"
 
 
 @dataclass
@@ -57,6 +62,8 @@ class Entry:
     mov_lm: object = None
     summary: str = ""
     opacity: float = 0.7
+    #: Stains to measure per grid tile; None means :func:`imgreg.grid.default_stains`.
+    stains: list | None = None
 
     @property
     def name(self) -> str:
@@ -70,6 +77,11 @@ class Entry:
 
     def reg_image(self):
         return self.src.reg_image(self.modality, self.channel, self.px_um)
+
+    def chosen_stains(self) -> list[str]:
+        options = stain_options(self.src)
+        chosen = default_stains(self.src, self.modality) if self.stains is None else self.stains
+        return [s for s in options if s in chosen]
 
     def clear_registration(self):
         self.coarse = None
@@ -98,6 +110,8 @@ class RegistrationWidget(QWidget):
         self._busy = False
         self._drag_links = []
         self._last_dir = str(Path.cwd())
+        self.grid = None
+        self._grid_layers = []
         self._build_ui()
         self._refresh_controls()
 
@@ -202,6 +216,48 @@ class RegistrationWidget(QWidget):
         rl.addWidget(self.summary)
         lay.addWidget(reg_box)
 
+        # Grid and stain intensity
+        grid_box = QGroupBox("Grid && stain intensity")
+        gl = QVBoxLayout(grid_box)
+        gform = QFormLayout()
+        self.tile_spin = QDoubleSpinBox()
+        self.tile_spin.setDecimals(1)
+        self.tile_spin.setRange(10.0, 10000.0)
+        self.tile_spin.setSingleStep(50.0)
+        self.tile_spin.setValue(DEFAULT_TILE_UM)
+        self.tile_spin.setSuffix(" µm")
+        self.tile_spin.setToolTip("Tile side, in microns of the reference image")
+        gform.addRow("Tile size", self.tile_spin)
+        self.analysis_spin = QDoubleSpinBox()
+        self.analysis_spin.setDecimals(2)
+        self.analysis_spin.setRange(0.0, 100.0)
+        self.analysis_spin.setSingleStep(0.25)
+        self.analysis_spin.setSpecialValueText("full resolution")
+        self.analysis_spin.setValue(DEFAULT_ANALYSIS_UM)
+        self.analysis_spin.setSuffix(" µm/px")
+        self.analysis_spin.setToolTip(
+            "Resolution the tile means are computed at (0 = full resolution)")
+        gform.addRow("Analysis resolution", self.analysis_spin)
+        gl.addLayout(gform)
+        self.tissue_only = QCheckBox("Tissue tiles only")
+        self.tissue_only.setChecked(True)
+        self.tissue_only.setToolTip("Drop tiles with no tissue in the reference image")
+        gl.addWidget(self.tissue_only)
+        self.create_grid_btn = QPushButton("Create Grid")
+        self.clear_grid_btn = QPushButton("Clear Grid")
+        self.create_grid_btn.clicked.connect(self._on_create_grid)
+        self.clear_grid_btn.clicked.connect(self._on_clear_grid)
+        gl.addWidget(_row(self.create_grid_btn, self.clear_grid_btn))
+        gl.addWidget(QLabel("Stains to measure in the selected image"))
+        self.stain_list = QListWidget()
+        self.stain_list.setMaximumHeight(110)
+        self.stain_list.itemChanged.connect(self._on_stain_toggled)
+        gl.addWidget(self.stain_list)
+        self.measure_btn = QPushButton("Measure && Export CSV…")
+        self.measure_btn.clicked.connect(self._on_measure)
+        gl.addWidget(self.measure_btn)
+        lay.addWidget(grid_box)
+
         # Files
         io_box = QGroupBox("Save / load")
         fl = QVBoxLayout(io_box)
@@ -303,6 +359,10 @@ class RegistrationWidget(QWidget):
         self.save_affine_btn.setEnabled(mov is not None and idle)
         self.export_btn.setEnabled(idle and any(x is not self.reference for x in self.entries))
         self.save_session_btn.setEnabled(idle and bool(self.entries))
+        self.create_grid_btn.setEnabled(idle and self.reference is not None)
+        self.clear_grid_btn.setEnabled(idle and self.grid is not None)
+        self.measure_btn.setEnabled(idle and self.grid is not None)
+        self.stain_list.setEnabled(has and idle)
         self.load_session_btn.setEnabled(idle)
         self.add_btn.setEnabled(idle)
 
@@ -541,6 +601,7 @@ class RegistrationWidget(QWidget):
         finally:
             for w in widgets:
                 w.blockSignals(False)
+        self._fill_stain_list()
         self._show_landmarks_of(self.current_moving())
         self._refresh_controls()
 
@@ -559,7 +620,10 @@ class RegistrationWidget(QWidget):
         e.modality, e.channel, e.px_um = (src.default_modality(), src.default_nuclear_channel(),
                                           src.pixel_size_um)
         e.flip_v = e.flip_h = False
+        e.stains = None
         e.clear_registration()
+        if e is self.reference:
+            self._clear_grid()
         self._add_layers(e)
         if e is not self.reference:
             self._ensure_landmark_layers(e)
@@ -572,6 +636,7 @@ class RegistrationWidget(QWidget):
         e = self.current()
         if e is not None:
             e.modality = text
+            self._fill_stain_list()
             self._refresh_controls()
 
     def _on_channel_changed(self, index):
@@ -583,6 +648,11 @@ class RegistrationWidget(QWidget):
         e = self.current()
         if e is not None:
             e.px_um = float(value) if value > 0 else None
+            if e is self.reference and self.grid is not None:
+                # The grid's tiles were sized with the old pixel size.
+                self._clear_grid()
+                self._status("Reference pixel size changed — grid cleared; create it again")
+                self._refresh_controls()
 
     def _on_opacity(self, value):
         e = self.current()
@@ -652,6 +722,7 @@ class RegistrationWidget(QWidget):
                 "Changing the reference clears every registration and landmark. Continue?"):
             return
         self.ref_index = self.entries.index(e)
+        self._clear_grid()
         e.opacity = 1.0
         for layer in e.layers:
             layer.opacity = 1.0
@@ -674,6 +745,7 @@ class RegistrationWidget(QWidget):
         idx = self.entries.index(e)
         self.entries.remove(e)
         if removing_ref:
+            self._clear_grid()
             self.ref_index = 0
             if self.entries:
                 self._reset_all_registrations()
@@ -827,6 +899,159 @@ class RegistrationWidget(QWidget):
             self._refresh_list()
         self._refresh_controls()
 
+    # ── grid and stain intensity ─────────────────────────────────────────
+
+    def _fill_stain_list(self):
+        e = self.current()
+        with _blocked(self.stain_list):
+            self.stain_list.clear()
+            if e is None:
+                return
+            chosen = set(e.chosen_stains())
+            for name in stain_options(e.src):
+                item = QListWidgetItem(name)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Checked if name in chosen
+                                   else Qt.CheckState.Unchecked)
+                self.stain_list.addItem(item)
+
+    def _on_stain_toggled(self, _item=None):
+        e = self.current()
+        if e is None:
+            return
+        e.stains = [self.stain_list.item(i).text() for i in range(self.stain_list.count())
+                    if self.stain_list.item(i).checkState() == Qt.CheckState.Checked]
+
+    def _clear_grid(self):
+        for layer in self._grid_layers:
+            if layer in self.viewer.layers:
+                self.viewer.layers.remove(layer)
+        self._grid_layers = []
+        self.grid = None
+
+    def _on_clear_grid(self):
+        self._clear_grid()
+        self._status("Grid cleared")
+        self._refresh_controls()
+
+    def _on_create_grid(self, _checked=False, on_done=None):
+        ref = self.reference
+        if ref is None:
+            return
+        if not ref.px_um:
+            QMessageBox.information(
+                self, "Pixel size needed",
+                "The grid is sized in microns, so it needs the reference image's pixel "
+                "size (µm/px). Select the reference and set it in the Images panel.")
+            return
+        tile_um, tissue_only = self.tile_spin.value(), self.tissue_only.isChecked()
+        src, modality, px = ref.src, ref.modality, ref.px_um
+
+        def build():
+            tissue = grid_tissue_mask(src, modality) if tissue_only else None
+            return make_grid(src.shape_yx, px, tile_um, tissue=tissue)
+
+        def done(grid):
+            if self.reference is not ref:
+                return
+            if grid.n_kept == 0:
+                self._status("No tissue found in the reference — untick 'Tissue tiles only'")
+                return
+            self._show_grid(grid)
+            self._status(f"Grid of {grid.tile_um:g} µm tiles ({grid.tile_px:.1f} px): "
+                         f"{grid.n_kept} of {grid.n_rows * grid.n_cols} tiles measured")
+            self._refresh_controls()
+            if on_done is not None:
+                on_done()
+
+        self._run("Create Grid", build, done)
+
+    def _show_grid(self, grid):
+        from napari.utils.colormaps import DirectLabelColormap
+
+        self._clear_grid()
+        self.grid = grid
+        h, w = grid.ref_shape_yx
+        # Reference pixel i spans world [i - 0.5, i + 0.5]; tile edges sit between pixels.
+        ys = [grid.bounds(r, 0)[0] - 0.5 for r in range(grid.n_rows)] + [h - 0.5]
+        xs = [grid.bounds(0, c)[1] - 0.5 for c in range(grid.n_cols)] + [w - 0.5]
+        lines = ([np.array([[y, -0.5], [y, w - 0.5]]) for y in ys]
+                 + [np.array([[-0.5, x], [h - 0.5, x]]) for x in xs])
+        width = max(1.0, grid.tile_px / 60.0)
+        tiles = self.viewer.add_labels(
+            grid.keep.astype(np.uint8), name="Grid tiles", opacity=0.25,
+            scale=(grid.tile_px, grid.tile_px),
+            translate=(grid.tile_px / 2 - 0.5, grid.tile_px / 2 - 0.5),
+            colormap=DirectLabelColormap(color_dict={None: "transparent", 0: "transparent",
+                                                     1: GRID_COLOR}))
+        outline = self.viewer.add_shapes(lines, shape_type="line", name="Grid",
+                                         edge_color=GRID_COLOR, edge_width=width)
+        kept = grid.kept_tiles()
+        centres = np.array([[(grid.bounds(r, c)[0] + grid.bounds(r, c)[2]) / 2 - 0.5,
+                             (grid.bounds(r, c)[1] + grid.bounds(r, c)[3]) / 2 - 0.5]
+                            for r, c in kept]).reshape(-1, 2)
+        ids = self.viewer.add_points(
+            centres, name="Grid IDs", size=width, face_color=GRID_COLOR, border_width=0,
+            features={"tile": [grid.tile_id(r, c) for r, c in kept]},
+            text={"string": "{tile}", "size": 9, "color": GRID_COLOR}, visible=False)
+        self._grid_layers = [tiles, outline, ids]
+        for layer in self._grid_layers:
+            layer.editable = False
+        self.viewer.layers.selection.active = self.reference.layers[0] \
+            if self.reference and self.reference.layers else None
+
+    def _on_measure(self):
+        grid, ref = self.grid, self.reference
+        if grid is None or ref is None:
+            return
+        jobs, skipped, unstained = [], [], []
+        for e in [ref] + [x for x in self.entries if x is not ref]:
+            if e is not ref and e.fit() is None:
+                skipped.append(e.name)
+                continue
+            stains = e.chosen_stains()
+            if not stains:
+                unstained.append(e.name)
+                continue
+            combined = np.eye(3) if e is ref else e.world_affine()
+            jobs.append((e.name, e.src, combined, stains))
+        if not jobs:
+            self._status("Nothing to measure: tick at least one stain on a registered image")
+            return
+        default = f"{Path(ref.name).stem.replace('.ome', '')}_grid_intensity.csv"
+        path = self._ask_path(True, "Export grid intensities", default, "CSV (*.csv)")
+        if not path:
+            return
+        if not path.lower().endswith(".csv"):
+            path += ".csv"
+        analysis_um = self.analysis_spin.value()
+        last = [-1]
+
+        def progress(done, total):
+            pct = int(100 * done / max(total, 1))
+            if pct != last[0]:
+                last[0] = pct
+                self._status(f"Measuring tiles: {pct}%")
+
+        def run():
+            measured = measure_grid(grid, jobs, analysis_um, progress=progress)
+            return write_csv(path, grid, measured)
+
+        def done(n_rows):
+            res = "full resolution" if analysis_um <= 0 else f"{analysis_um:g} µm/px"
+            lines = [f"Grid intensities: {grid.n_kept} tiles of {grid.tile_um:g} µm, "
+                     f"measured at {res}", ""]
+            lines += [f"  {name}: {', '.join(stains)}" for name, _, _, stains in jobs]
+            if skipped:
+                lines += ["", "Skipped (not registered): " + ", ".join(skipped)]
+            if unstained:
+                lines += ["", "Skipped (no stain ticked): " + ", ".join(unstained)]
+            lines += ["", f"{n_rows} rows written to {path}"]
+            self.summary.setPlainText("\n".join(lines))
+            self._status(f"Wrote {n_rows} rows to {Path(path).name}")
+
+        self._run("Measure", run, done)
+
     # ── landmarks files ──────────────────────────────────────────────────
 
     def _on_save_landmarks(self):
@@ -973,14 +1198,16 @@ class RegistrationWidget(QWidget):
                 "channel": e.channel, "pixel_size_um": e.px_um,
                 "flip_v": e.flip_v, "flip_h": e.flip_h,
                 "coarse": e.coarse, "fine": e.fine, "fine_source": e.fine_source,
-                "model": e.model, "opacity": e.opacity,
+                "model": e.model, "opacity": e.opacity, "stains": e.stains,
                 # As clicked: moving landmarks in unflipped layer coordinates.
                 "reference_landmarks_yx": (np.asarray(e.ref_lm.data) if e.ref_lm is not None
                                            else None),
                 "moving_landmarks_yx": (np.asarray(e.mov_lm.data) if e.mov_lm is not None
                                         else None),
             })
-        save_session(path, self.ref_index, images)
+        grid = {"tile_um": self.tile_spin.value(), "tissue_only": self.tissue_only.isChecked(),
+                "analysis_um": self.analysis_spin.value(), "shown": self.grid is not None}
+        save_session(path, self.ref_index, images, grid=grid)
         self._status(f"Session saved to {Path(path).name}")
 
     def _on_load_session(self):
@@ -996,11 +1223,19 @@ class RegistrationWidget(QWidget):
             return
         if self.entries and not self._confirm("Close the current images and load the session?"):
             return
+        self._clear_grid()
         for e in list(self.entries):
             self._remove_layers(e)
             e.src.close()
         self.entries.clear()
         images = data["images"]
+        grid = data.get("grid") or {}
+        if grid.get("tile_um"):
+            self.tile_spin.setValue(float(grid["tile_um"]))
+        if grid.get("analysis_um") is not None:
+            self.analysis_spin.setValue(float(grid["analysis_um"]))
+        if grid.get("tissue_only") is not None:
+            self.tissue_only.setChecked(bool(grid["tissue_only"]))
         ref = data["reference"]
         order = [ref] + [i for i in range(len(images)) if i != ref]
         missing = [images[i]["path"] for i in order if not Path(images[i]["path"]).exists()]
@@ -1037,6 +1272,8 @@ class RegistrationWidget(QWidget):
             self.image_list.setCurrentRow(0)
             self._on_selection_changed(0)
             self._status(f"Session loaded from {Path(path).name}")
+            if grid.get("shown") and self.reference is not None and self.reference.px_um:
+                self._on_create_grid()
 
         self._set_busy(True)
         self._status("Opening session images…")
@@ -1057,6 +1294,8 @@ class RegistrationWidget(QWidget):
         e.coarse, e.fine = rec.get("coarse"), rec.get("fine")
         e.fine_source = rec.get("fine_source")
         e.model = rec.get("model") or e.model
+        if isinstance(rec.get("stains"), list):
+            e.stains = [str(s) for s in rec["stains"]]
         if rec.get("opacity") is not None:
             e.opacity = float(rec["opacity"])
             for layer in e.layers:

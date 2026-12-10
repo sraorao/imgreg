@@ -73,6 +73,52 @@ confidence for automatic fits: a match score and margin for coarse, an
 enrichment over chance for fine. `LOW CONFIDENCE` means you should check the
 overlay.
 
+## Grid & stain intensity
+
+Once the images are registered, you can compare staining tile by tile across
+all of them.
+
+1. Set **Tile size** (default 250 µm, measured in the reference image) and click
+   **Create Grid**. This needs the reference image's pixel size.
+   - With **Tissue tiles only** (the default), tiles with no tissue in the
+     reference are dropped.
+   - Measured tiles are tinted yellow. The hidden **Grid IDs** layer labels
+     each tile `r<row>_c<col>`.
+2. Select each image and tick the stains to measure in it:
+   - **RGB brightfield**: Haematoxylin, Eosin and DAB, as optical density from
+     Ruifrok–Johnston colour deconvolution (skimage `rgb2hed`). Higher means
+     more stain. Red, Green and Blue are also offered as raw values.
+     Haematoxylin and Eosin are ticked by default.
+   - **Fluorescence / multichannel**: each channel by name, as raw pixel
+     values. All channels are ticked by default.
+3. Click **Measure & Export CSV…**.
+   - The reference and every registered moving image are measured.
+     Unregistered images are skipped and listed in the summary.
+   - Each moving image is resampled through its registration, so a tile covers
+     the same tissue in every image.
+
+**Analysis resolution** (default 1 µm/px; 0 = full resolution) sets the pixel
+size the tile means are computed at. It is read from the nearest pyramid
+level. Optical density is computed after downsampling, so on very
+heterogeneous tissue the means are slightly lower than at full resolution.
+Keep the same setting across a study.
+
+The CSV is in long format, with one row per tile × image × stain:
+
+| Column | Meaning |
+|---|---|
+| `tile_id`, `row`, `col` | Tile identity (`r<row>_c<col>`) |
+| `y0_px` … `x1_px` | Tile bounds in reference pixels (end-exclusive; edge tiles may be partial) |
+| `y0_um` … `x1_um` | The same bounds in µm |
+| `tissue_fraction` | Fraction of the tile that is tissue in the reference (1 when *Tissue tiles only* is off) |
+| `image`, `stain`, `unit` | Which measurement. `unit` is `OD` or `raw` |
+| `mean_intensity` | Mean over the analysis pixels of the tile covered by that image. Empty if none |
+| `n_pixels` | Analysis pixels averaged |
+| `coverage` | Fraction of the tile that the image covers (below 1 past a section's edge) |
+
+Sessions save the stain choices and grid settings, and recreate the grid on
+load.
+
 ## Coordinate conventions
 
 - The napari world is the **reference image's full-resolution pixel grid**.

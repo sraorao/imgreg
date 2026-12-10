@@ -123,14 +123,23 @@ def _full_scale(dtype) -> float:
     return float(np.iinfo(dtype).max) if np.issubdtype(dtype, np.integer) else 1.0
 
 
-def haematoxylin_od(rgb) -> np.ndarray:
-    """Haematoxylin optical density of an RGB tile (skimage ``rgb2hed``), float32."""
+def hed_od(rgb) -> np.ndarray:
+    """Haematoxylin, eosin and DAB optical density of an RGB tile, (Y, X, 3) float32.
+
+    Ruifrok & Johnston colour deconvolution (skimage ``rgb2hed``). Integer input
+    is scaled by its dtype's full range, so uint8 and uint16 agree.
+    """
     from skimage.color import rgb2hed
 
     arr = np.asarray(rgb)[..., :3]
     if not np.issubdtype(arr.dtype, np.floating):
         arr = arr.astype(np.float32) / _full_scale(arr.dtype)
-    return rgb2hed(arr)[..., 0].astype(np.float32)
+    return rgb2hed(arr).astype(np.float32)
+
+
+def haematoxylin_od(rgb) -> np.ndarray:
+    """Haematoxylin optical density of an RGB tile (skimage ``rgb2hed``), float32."""
+    return hed_od(rgb)[..., 0]
 
 
 def _parabolic(left, centre, right):

@@ -7,6 +7,7 @@ fine align, drag-to-adjust, affine / session / image export and restore.
 
 from __future__ import annotations
 
+import csv
 import os
 import time
 
@@ -20,6 +21,7 @@ pytestmark = pytest.mark.skipif(
 
 napari = pytest.importorskip("napari")
 
+from qtpy.QtCore import Qt  # noqa: E402
 from qtpy.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
 
 from imgreg.registration import apply_affine, disagreement_px, flip_matrix  # noqa: E402
@@ -140,11 +142,35 @@ def test_load_coarse_landmarks_and_files(widget, tmp_path, monkeypatch):
     with tifffile.TiffFile(tmp_path / "moving_registered.ome.tif") as tif:
         assert tif.series[0].shape == ref.src.shape_yx + (3,)
 
+    # Grid over the tissue, per-tile stain means, CSV.
+    widget.tile_spin.setValue(40.0)                 # 100 reference px at 0.4 um/px
+    widget._on_create_grid()
+    _wait(lambda: not widget._busy)
+    grid = widget.grid
+    assert grid is not None, widget.status_label.text()
+    assert (grid.n_rows, grid.n_cols) == (6, 6) and 0 < grid.n_kept <= 36
+    assert {"Grid", "Grid tiles", "Grid IDs"} <= {layer.name for layer in widget.viewer.layers}
+    widget.image_list.setCurrentRow(0)
+    assert [widget.stain_list.item(i).text() for i in range(2)] == ["CD3", "DAPI"]
+    widget.stain_list.item(0).setCheckState(Qt.CheckState.Unchecked)
+    assert ref.stains == ["DAPI"]
+    _save_to(monkeypatch, tmp_path / "grid.csv")
+    widget._on_measure()
+    _wait(lambda: not widget._busy)
+    with open(tmp_path / "grid.csv", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    stains = {(r["image"], r["stain"]) for r in rows}
+    assert stains == {(ref.name, "DAPI"), (mov.name, "Haematoxylin"), (mov.name, "Eosin")}
+    assert len(rows) == 3 * grid.n_kept
+    assert any(r["mean_intensity"] for r in rows if r["image"] == mov.name)
+
     # Session round trip.
     _save_to(monkeypatch, tmp_path / "session.json")
     widget._on_save_session()
     widget.load_session_file(tmp_path / "session.json")
-    _wait(lambda: len(widget.entries) == 2 and not widget._busy)
+    _wait(lambda: len(widget.entries) == 2 and not widget._busy and widget.grid is not None)
+    assert widget.entries[0].stains == ["DAPI"] and widget.tile_spin.value() == 40.0
+    assert widget.grid.n_kept == grid.n_kept
     back = widget.entries[1]
     # The affine came back in through Load Landmarks, so that is its recorded source.
     assert back.flip_h and back.fine_source == "loaded"

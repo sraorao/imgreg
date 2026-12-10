@@ -4,6 +4,24 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Added
+- Grid & stain intensity (`imgreg.grid` plus a widget panel):
+  - A square grid over the reference image (tile size in µm, default 250),
+    optionally restricted to tiles with tissue.
+  - Per-image stain choice: Haematoxylin / Eosin / DAB optical density by
+    colour deconvolution, raw Red / Green / Blue, or any fluorescence channel.
+  - Mean intensity per tile for the reference and every registered image,
+    computed in the reference frame at an adjustable resolution (default
+    1 µm/px).
+  - Exported as a long-format CSV with tile bounds (px and µm),
+    tissue_fraction, n_pixels and coverage.
+  - Sessions keep the stain choices and grid settings.
+- `nuclei.hed_od()` returns all three Ruifrok–Johnston OD planes.
+  `haematoxylin_od()` now uses it.
+- `tissue_mask*()` take `outline=False` to keep every piece of tissue, not only
+  the largest.
+- `save_session(..., grid=...)` stores the grid settings.
+
 ### Changed
 - `scripts/install.sh` takes `--name NAME` to install into a differently named
   env (and passes it to `env create`), alongside `--dev`.
