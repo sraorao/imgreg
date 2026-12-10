@@ -7,12 +7,15 @@ import csv
 import cv2
 import numpy as np
 import pytest
+import tifffile
 
+import imgreg.grid as grid_mod
 from imgreg.grid import (
     CSV_COLUMNS, DAB, EOSIN, HAEMATOXYLIN, RED, analysis_scale, default_stains, grid_tissue_mask,
-    make_grid, measure_grid, stain_options, write_csv,
+    heatmap_rgba, make_grid, measure_grid, plan_blocks, stain_options, tile_values, value_limits,
+    write_csv,
 )
-from imgreg.io import ImageSource
+from imgreg.io import ImageSource, open_image
 from imgreg.registration import BRIGHTFIELD, FLUORESCENCE, to_xy
 
 
@@ -162,3 +165,109 @@ def test_only_kept_tiles_are_measured_and_written(tmp_path):
     (m,) = measure_grid(g, [("img", _src(img, px=1.0), np.eye(3), ["C0"])], 1.0)
     assert m.counts[0] > 0 and (m.counts[1:] == 0).all()
     assert write_csv(tmp_path / "g.csv", g, [m]) == 1
+
+
+# ─── Parallelism ─────────────────────────────────────────────────────────────
+
+def _files(tmp_path):
+    """An RGB TIFF reference and a CYX OME-TIFF, both real files, with a pyramid."""
+    rng = np.random.default_rng(9)
+    rgb = cv2.GaussianBlur(rng.integers(40, 250, (600, 700, 3), dtype=np.uint8), (0, 0), 3)
+    ref = tmp_path / "ref.tif"
+    tifffile.imwrite(ref, rgb, photometric="rgb", tile=(128, 128))
+    cyx = np.stack([cv2.GaussianBlur(rng.integers(0, 4000, (560, 640)).astype(np.uint16),
+                                     (0, 0), 4) for _ in range(2)])
+    mov = tmp_path / "mov.ome.tif"
+    tifffile.imwrite(mov, cyx, ome=True, tile=(128, 128),
+                     metadata={"axes": "CYX", "Channel": {"Name": ["DAPI", "CD8"]}})
+    return open_image(ref), open_image(mov)
+
+
+def test_processes_and_threads_give_the_same_answer(tmp_path):
+    ref, mov = _files(tmp_path)
+    g = make_grid(ref.shape_yx, 0.5, tile_um=40.0)
+    T = np.array([[0.98, 0.06, 15.0], [-0.06, 0.98, 30.0], [0, 0, 1]])
+    images = [("ref", ref, np.eye(3), [HAEMATOXYLIN, EOSIN, RED]),
+              ("mov", mov, T, ["CD8", "DAPI"])]
+    for um in (0.5, 1.5):
+        a = measure_grid(g, images, um, workers=2, processes=False)
+        b = measure_grid(g, images, um, workers=2, processes=True)
+        for x, y in zip(a, b):
+            assert np.array_equal(x.counts, y.counts) and np.array_equal(x.totals, y.totals)
+            for st in x.sums:
+                assert np.allclose(x.mean(st), y.mean(st), rtol=1e-9, equal_nan=True)
+        assert (a[0].counts > 0).all() and (a[1].counts == 0).any()
+
+
+def test_auto_mode_uses_threads_for_images_not_on_disk(monkeypatch):
+    def refuse(*a, **k):
+        raise AssertionError("a process pool was started")
+
+    monkeypatch.setattr(grid_mod, "ProcessPoolExecutor", refuse)
+    img = np.full((512, 512), 9, np.uint16)
+    g = make_grid(img.shape, 0.25, tile_um=16.0)
+    (m,) = measure_grid(g, [("img", _src(img, px=0.25), np.eye(3), ["C0"])], 0, workers=8)
+    assert np.allclose(m.mean("C0"), 9)
+    with pytest.raises(ValueError):
+        measure_grid(g, [("img", _src(img, px=0.25), np.eye(3), ["C0"])], 0, processes=True)
+
+
+def test_blocks_shrink_until_every_worker_has_work():
+    g = make_grid((2048, 2048), 1.0, tile_um=100.0)
+    assert len(plan_blocks(g, 1.0, 2048, 2048, workers=1)) == 4           # 1024 px blocks
+    assert len(plan_blocks(g, 1.0, 2048, 2048, workers=8)) >= 32
+    assert len(plan_blocks(g, 1.0, 2048, 2048, workers=64)) == 64          # floor: 256 px
+    g.keep[:] = False
+    g.keep[0, 0] = True
+    assert len(plan_blocks(g, 1.0, 2048, 2048, workers=8)) == 1
+
+
+def test_a_broken_process_pool_falls_back_to_threads(tmp_path, monkeypatch):
+    from concurrent.futures.process import BrokenProcessPool
+
+    class Broken:
+        def __init__(self, *a, **k):
+            pass
+
+        def submit(self, *a, **k):
+            raise BrokenProcessPool("worker died")
+
+        def shutdown(self, *a, **k):
+            pass
+
+    ref, _ = _files(tmp_path)
+    g = make_grid(ref.shape_yx, 0.5, tile_um=40.0)
+    images = [("ref", ref, np.eye(3), [RED])]
+    want = measure_grid(g, images, 1.0, processes=False)
+    monkeypatch.setattr(grid_mod, "ProcessPoolExecutor", Broken)
+    with pytest.warns(RuntimeWarning, match="threads instead"):
+        got = measure_grid(g, images, 1.0, workers=4, processes=True)
+    assert np.allclose(got[0].mean(RED), want[0].mean(RED))
+
+
+def test_auto_mode_keeps_small_jobs_on_threads(tmp_path, monkeypatch):
+    def refuse(*a, **k):
+        raise AssertionError("a process pool was started")
+
+    monkeypatch.setattr(grid_mod, "ProcessPoolExecutor", refuse)
+    ref, _ = _files(tmp_path)                       # a real file, but tiny
+    g = make_grid(ref.shape_yx, 0.5, tile_um=40.0)
+    measure_grid(g, [("ref", ref, np.eye(3), [RED])], 0, workers=40)
+
+
+
+def test_heatmap_colours_kept_tiles_and_leaves_the_rest_clear():
+    img = np.zeros((300, 300), np.uint16)
+    img[:, 100:200], img[:, 200:] = 50, 100
+    g = make_grid(img.shape, 1.0, tile_um=100.0)
+    g.keep[2, :] = False
+    (m,) = measure_grid(g, [("img", _src(img, px=1.0), np.eye(3), ["C0"])], 1.0)
+    values = tile_values(g, m, "C0")
+    assert np.allclose(values[:2], [[0, 50, 100]] * 2) and np.isnan(values[2]).all()
+    assert value_limits(values, 0, 100) == (0.0, 100.0)
+    assert value_limits(np.full((2, 2), np.nan)) == (0.0, 1.0)
+    grey = lambda v: np.column_stack([v, v, v, np.ones_like(v)])  # noqa: E731
+    rgba = heatmap_rgba(values, grey, (0.0, 100.0), alpha=0.5)
+    assert rgba.shape == (3, 3, 4)
+    assert np.allclose(rgba[0, :, 0], [0, 0.5, 1]) and np.allclose(rgba[:2, :, 3], 0.5)
+    assert np.all(rgba[2] == 0)

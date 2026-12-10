@@ -16,8 +16,25 @@ All notable changes to this project are documented here.
   - Exported as a long-format CSV with tile bounds (px and µm),
     tissue_fraction, n_pixels and coverage.
   - Sessions keep the stain choices and grid settings.
+- After **Measure**, the grid is drawn as a heat map of the tile means.
+  - A selector chooses the image × stain to show, or `(off)`.
+  - A colour-bar legend shows the 1st–99th percentile range.
+  - Empty and non-tissue tiles stay transparent.
+  - The Grid IDs labels show each tile's value.
+- The grid measurement runs on all CPUs, set by a **CPUs** control:
+  - Large jobs go to a spawned process pool. Each worker reopens the image files
+    from their paths, and dask runs single-threaded in each worker.
+  - Small jobs stay on up to 4 threads.
+  - Blocks shrink (1024 → 256 px) until every worker has several.
+  - A broken pool falls back to threads with a warning.
+  - Results are identical to the thread path.
+  - On a 16k × 16k slide, two images at full resolution: 35 s with 4 threads,
+    10 s on 20 processes.
 - `nuclei.hed_od()` returns all three Ruifrok–Johnston OD planes.
   `haematoxylin_od()` now uses it.
+  - It evaluates skimage's `rgb2hed` formula in float32 with OpenCV: within
+    1e-5 of skimage, faster, and with no BLAS thread pool.
+  - Tile sums use `np.add.reduceat` per block instead of `np.bincount`.
 - `tissue_mask*()` take `outline=False` to keep every piece of tissue, not only
   the largest.
 - `save_session(..., grid=...)` stores the grid settings.

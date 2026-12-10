@@ -164,6 +164,27 @@ def test_load_coarse_landmarks_and_files(widget, tmp_path, monkeypatch):
     assert len(rows) == 3 * grid.n_kept
     assert any(r["mean_intensity"] for r in rows if r["image"] == mov.name)
 
+    # The grid is now a heat map of the first result; the selector switches it.
+    items = [widget.heat_combo.itemText(i) for i in range(widget.heat_combo.count())]
+    assert items == ["(off)", f"{ref.name} — DAPI", f"{mov.name} — Haematoxylin",
+                     f"{mov.name} — Eosin"]
+    heat = widget._heat_layer
+    assert heat is not None and heat.data.shape == (6, 6, 4)
+    assert np.all(heat.data[~grid.keep][:, 3] == 0)       # tiles without tissue: clear
+    names = [layer.name for layer in widget.viewer.layers]
+    assert names.index(heat.name) < names.index("Grid")   # under the grid lines
+    by_tile = {r["tile_id"]: r["mean_intensity"] for r in rows
+               if r["image"] == mov.name and r["stain"] == "Eosin"}
+    widget.heat_combo.setCurrentIndex(3)
+    ids = next(layer for layer in widget.viewer.layers if layer.name == "Grid IDs")
+    for tile, value in zip(ids.features["tile"], ids.features["value"]):
+        assert (by_tile[tile] == "" and np.isnan(value)) or \
+            float(by_tile[tile]) == pytest.approx(value, rel=1e-5)
+    assert widget.heat_range_label.text().endswith("OD")
+    widget.heat_combo.setCurrentIndex(0)
+    assert widget._heat_layer is None and widget._grid_layers[0].visible
+    widget.heat_combo.setCurrentIndex(1)
+
     # Session round trip.
     _save_to(monkeypatch, tmp_path / "session.json")
     widget._on_save_session()

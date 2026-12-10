@@ -96,12 +96,35 @@ all of them.
      Unregistered images are skipped and listed in the summary.
    - Each moving image is resampled through its registration, so a tile covers
      the same tissue in every image.
+4. When it finishes, the grid becomes a **heat map** of the tile means
+   (inferno colour map; empty and non-tissue tiles stay clear).
+   - The **Heat map** selector switches between every measured image × stain,
+     or `(off)`.
+   - The legend shows the colour range: the 1st–99th percentile of the tile
+     means.
+   - The **Grid IDs** layer (hidden by default) labels each tile with its
+     value.
 
 **Analysis resolution** (default 1 µm/px; 0 = full resolution) sets the pixel
 size the tile means are computed at. It is read from the nearest pyramid
 level. Optical density is computed after downsampling, so on very
 heterogeneous tissue the means are slightly lower than at full resolution.
 Keep the same setting across a study.
+
+**CPUs** (default: all) sets how many worker processes measure the tiles.
+- Large jobs run in separate processes. Each one opens the image files itself
+  from their paths. Threads don't scale here, because dask's per-read
+  scheduling holds Python's global lock.
+- Small jobs (about 8 s of work or less) stay on threads, because starting the
+  processes would take longer than the work.
+- With hyperthreading, setting it to the number of physical cores is usually
+  just as fast.
+- When calling `imgreg.grid.measure_grid` from a script, put the call under
+  `if __name__ == "__main__":`. Without it, the worker processes can't start,
+  and it falls back to threads with a warning.
+
+On a 16k × 16k RGB test slide on a 2 × 10-core Xeon, measuring two images at
+full resolution took 35 s with the old 4 threads, and 10 s on 20 processes.
 
 The CSV is in long format, with one row per tile × image × stain:
 

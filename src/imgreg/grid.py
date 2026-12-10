@@ -26,8 +26,13 @@ from __future__ import annotations
 
 import csv
 import math
-from concurrent.futures import ThreadPoolExecutor
+import multiprocessing as mp
+import os
+import warnings
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -48,8 +53,15 @@ RGB_STAINS = _HED + _RGB
 #: Default tile size and analysis resolution, microns.
 DEFAULT_TILE_UM = 250.0
 DEFAULT_ANALYSIS_UM = 1.0
-#: Analysis pixels per side of one measurement block.
+#: Analysis pixels per side of one measurement block, and the smallest it is
+#: cut down to so that every worker has several blocks.
 _BLOCK = 1024
+_MIN_BLOCK = 256
+#: Analysis pixels (summed over images) below which threads beat starting
+#: worker processes: about 8 s of single-core work.
+_PROCESS_MIN_PIXELS = 64_000_000
+#: Threads stop helping beyond this (dask scheduling holds the GIL).
+_MAX_THREADS = 4
 #: Thumbnail size the grid's tissue mask is computed at.
 _TISSUE_LONG_SIDE = 2048
 
@@ -243,76 +255,57 @@ def analysis_scale(grid: Grid, analysis_um) -> float:
     return max(1.0, float(analysis_um) / grid.ref_px_um)
 
 
-def measure_grid(grid: Grid, images, analysis_um=DEFAULT_ANALYSIS_UM, progress=None,
-                 workers=4) -> list[TileMeasurement]:
-    """Sum each stain over the kept tiles of every image.
+def available_cpus() -> int:
+    """CPUs this process may run on."""
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:          # not Linux
+        return os.cpu_count() or 1
 
-    ``images`` is a list of ``(name, src, combined_yx, stains)``: *combined_yx*
-    maps raw *src* pixels to reference pixels (``np.eye(3)`` for the reference
-    itself). ``progress(done_blocks, total_blocks)`` is called as blocks finish.
+
+def _tiles_along(start, n, s, tile_px, n_tiles):
+    """Tiles met by analysis pixels ``start .. start + n`` along one axis.
+
+    Returns ``(tiles, offsets)``: the distinct tile indices, increasing, and
+    where each one's run of analysis pixels starts (for ``np.add.reduceat``).
     """
-    s = analysis_scale(grid, analysis_um)
-    h, w = grid.ref_shape_yx
-    ah, aw = int(math.ceil(h / s)), int(math.ceil(w / s))
-    n_tiles = grid.n_rows * grid.n_cols
-    keep_flat = grid.keep.ravel()
-    # Tile row / column of every analysis row / column.
-    tr_all = _tile_of(np.arange(ah) * s, grid.tile_px, grid.n_rows)
-    tc_all = _tile_of(np.arange(aw) * s, grid.tile_px, grid.n_cols)
-    totals = np.outer(np.bincount(tr_all, minlength=grid.n_rows),
-                      np.bincount(tc_all, minlength=grid.n_cols)).ravel().astype(np.int64)
+    t = _tile_of(np.arange(start, start + n) * s, tile_px, n_tiles)
+    offsets = np.r_[0, np.nonzero(np.diff(t))[0] + 1]
+    return t[offsets], offsets
 
-    blocks = []
-    for oy in range(0, ah, _BLOCK):
-        for ox in range(0, aw, _BLOCK):
-            th, tw = min(_BLOCK, ah - oy), min(_BLOCK, aw - ox)
-            rows = np.unique(tr_all[oy:oy + th])
-            cols = np.unique(tc_all[ox:ox + tw])
-            if grid.keep[np.ix_(rows, cols)].any():
-                blocks.append((oy, ox, th, tw))
 
-    jobs = [(name, src, np.asarray(m, dtype=np.float64), list(stains))
-            for name, src, m, stains in images if stains]
-    total = len(blocks) * len(jobs)
-    done = [0]
-    out = []
-    for name, src, combined, stains in jobs:
-        inv = np.linalg.inv(combined)
-        mh, mw = src.shape_yx
+def _measure_block(src, combined, stains, grid: Grid, s, block):
+    """Per-tile pixel counts and stain sums for one analysis block of one image.
 
-        def one(block, src=src, combined=combined, inv=inv, stains=stains, mh=mh, mw=mw):
-            oy, ox, th, tw = block
-            tid = (tr_all[oy:oy + th, None] * grid.n_cols + tc_all[None, ox:ox + tw])
-            # Raw moving position of each analysis pixel: inside the image?
-            gy = (np.arange(oy, oy + th, dtype=np.float64) * s)[:, None]
-            gx = (np.arange(ox, ox + tw, dtype=np.float64) * s)[None, :]
-            my = inv[0, 0] * gy + inv[0, 1] * gx + inv[0, 2]
-            mx = inv[1, 0] * gy + inv[1, 1] * gx + inv[1, 2]
-            valid = ((my > -0.5) & (my < mh - 0.5) & (mx > -0.5) & (mx < mw - 0.5)
-                     & keep_flat[tid])
-            if not valid.any():
-                return None
-            planes = _render_planes(src, combined, s, oy, ox, th, tw, stains)
-            ids = tid[valid]
-            counts = np.bincount(ids, minlength=n_tiles)
-            sums = {st: np.bincount(ids, weights=p[valid], minlength=n_tiles)
-                    for st, p in planes.items()}
-            return counts, sums
+    Returns ``(rows, cols, counts, sums)`` (tile rows and columns met by the
+    block, a (rows, cols) count array and a ``{stain: (rows, cols) sums}`` dict),
+    or None if no kept, covered pixel is in the block.
+    """
+    oy, ox, th, tw = block
+    rows, roff = _tiles_along(oy, th, s, grid.tile_px, grid.n_rows)
+    cols, coff = _tiles_along(ox, tw, s, grid.tile_px, grid.n_cols)
+    tr = _tile_of(np.arange(oy, oy + th) * s, grid.tile_px, grid.n_rows)
+    tc = _tile_of(np.arange(ox, ox + tw) * s, grid.tile_px, grid.n_cols)
+    # Raw moving position of each analysis pixel: inside the image, in a kept tile?
+    inv = np.linalg.inv(combined)
+    mh, mw = src.shape_yx
+    gy = (np.arange(oy, oy + th, dtype=np.float64) * s)[:, None]
+    gx = (np.arange(ox, ox + tw, dtype=np.float64) * s)[None, :]
+    my = inv[0, 0] * gy + inv[0, 1] * gx + inv[0, 2]
+    mx = inv[1, 0] * gy + inv[1, 1] * gx + inv[1, 2]
+    valid = ((my > -0.5) & (my < mh - 0.5) & (mx > -0.5) & (mx < mw - 0.5)
+             & grid.keep[tr[:, None], tc[None, :]])
+    if not valid.any():
+        return None
+    planes = _render_planes(src, combined, s, oy, ox, th, tw, stains)
 
-        counts = np.zeros(n_tiles, np.int64)
-        sums = {st: np.zeros(n_tiles) for st in stains}
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for res in pool.map(one, blocks):
-                done[0] += 1
-                if progress is not None:
-                    progress(done[0], total)
-                if res is None:
-                    continue
-                counts += res[0]
-                for st, v in res[1].items():
-                    sums[st] += v
-        out.append(TileMeasurement(name=name, sums=sums, counts=counts, totals=totals))
-    return out
+    def per_tile(a):
+        return np.add.reduceat(np.add.reduceat(a, roff, axis=0, dtype=np.float64),
+                               coff, axis=1)
+
+    counts = np.rint(per_tile(valid.astype(np.float32))).astype(np.int64)
+    sums = {st: per_tile(np.where(valid, p, np.float32(0))) for st, p in planes.items()}
+    return rows, cols, counts, sums
 
 
 def _render_planes(src, combined, s, oy, ox, th, tw, stains):
@@ -324,6 +317,193 @@ def _render_planes(src, combined, s, oy, ox, th, tw, stains):
                 for st in stains}
     block = _render_tile(src, combined, s, oy, ox, th, tw)
     return stain_planes(block, src, stains)
+
+
+# Worker-process state, set by _worker_init in each process of the pool.
+_WORKER: dict = {}
+
+
+def _worker_init(grid, s, specs):
+    """Process-pool initializer: one dask thread per process, images opened lazily."""
+    import dask
+
+    dask.config.set(scheduler="synchronous")
+    _WORKER.update(grid=grid, s=s, specs=specs, sources={})
+
+
+def _worker_block(job, block):
+    """Measure one block in a worker process, opening the image on first use.
+
+    Open files and their dask graphs do not pickle reliably, so each worker
+    opens its own copy from the path, as napari's own readers do.
+    """
+    from imgreg.io import open_image
+
+    path, scene, combined, stains = _WORKER["specs"][job]
+    src = _WORKER["sources"].get(job)
+    if src is None:
+        src = _WORKER["sources"][job] = open_image(path, scene=scene)
+    return job, block, _measure_block(src, combined, stains, _WORKER["grid"], _WORKER["s"],
+                                      block)
+
+
+def _blocks(grid, s, ah, aw, size):
+    """Analysis blocks of *size* that touch at least one kept tile."""
+    out = []
+    for oy in range(0, ah, size):
+        th = min(size, ah - oy)
+        rows, _ = _tiles_along(oy, th, s, grid.tile_px, grid.n_rows)
+        for ox in range(0, aw, size):
+            tw = min(size, aw - ox)
+            cols, _ = _tiles_along(ox, tw, s, grid.tile_px, grid.n_cols)
+            if grid.keep[np.ix_(rows, cols)].any():
+                out.append((oy, ox, th, tw))
+    return out
+
+
+def plan_blocks(grid, s, ah, aw, workers, n_images=1):
+    """Blocks small enough that every worker has several to do (down to _MIN_BLOCK)."""
+    size = _BLOCK
+    blocks = _blocks(grid, s, ah, aw, size)
+    while size > _MIN_BLOCK and len(blocks) * n_images < 4 * workers:
+        size //= 2
+        blocks = _blocks(grid, s, ah, aw, size)
+    return blocks
+
+
+def measure_grid(grid: Grid, images, analysis_um=DEFAULT_ANALYSIS_UM, progress=None,
+                 workers=None, processes=None) -> list[TileMeasurement]:
+    """Sum each stain over the kept tiles of every image, on all CPUs.
+
+    ``images`` is a list of ``(name, src, combined_yx, stains)``: *combined_yx*
+    maps raw *src* pixels to reference pixels (``np.eye(3)`` for the reference
+    itself). ``progress(done_blocks, total_blocks)`` is called as blocks finish.
+
+    ``workers`` defaults to every available CPU. The blocks of all images run on
+    one pool of **processes** (spawned, never forked, so this is safe inside a
+    Qt app), each re-opening the image files from their paths: threads do not
+    scale here, because dask's per-read scheduling holds the GIL. ``processes``
+    None chooses automatically: processes when every image is a file on disk
+    and there is enough work to repay the workers' start-up (else up to
+    ``_MAX_THREADS`` threads). If the process pool breaks (e.g. a script without
+    an ``if __name__ == "__main__":`` guard), it falls back to threads with a
+    warning.
+    """
+    workers = max(1, int(workers or available_cpus()))
+    s = analysis_scale(grid, analysis_um)
+    h, w = grid.ref_shape_yx
+    ah, aw = int(math.ceil(h / s)), int(math.ceil(w / s))
+    tr_all = _tile_of(np.arange(ah) * s, grid.tile_px, grid.n_rows)
+    tc_all = _tile_of(np.arange(aw) * s, grid.tile_px, grid.n_cols)
+    totals = np.outer(np.bincount(tr_all, minlength=grid.n_rows),
+                      np.bincount(tc_all, minlength=grid.n_cols)).astype(np.int64)
+
+    jobs = [(name, src, np.asarray(m, dtype=np.float64), list(stains))
+            for name, src, m, stains in images if stains]
+    reopenable = all(Path(src.path).is_file() for _, src, _, _ in jobs)
+    if processes is None:
+        # Spawning workers costs ~1.5 s of imports each: only worth it for real work.
+        work = sum(th * tw for _, _, th, tw in _blocks(grid, s, ah, aw, _BLOCK)) * len(jobs)
+        processes = workers > 1 and reopenable and work >= _PROCESS_MIN_PIXELS
+    elif processes and not reopenable:
+        raise ValueError("measuring in processes needs every image to be a file on disk")
+
+    if processes:
+        try:
+            counts, sums = _run_pool(grid, s, ah, aw, jobs, workers, True, progress)
+        except BrokenProcessPool as exc:
+            # Typically a script that starts work at import time, without the
+            # ``if __name__ == "__main__":`` guard that spawned workers need.
+            warnings.warn(f"process pool failed ({exc}); measuring with threads instead",
+                          RuntimeWarning, stacklevel=2)
+            processes = False
+    if not processes:
+        counts, sums = _run_pool(grid, s, ah, aw, jobs, min(workers, _MAX_THREADS), False,
+                                 progress)
+
+    return [TileMeasurement(name=name, sums={st: v.ravel() for st, v in sums[j].items()},
+                            counts=counts[j].ravel(), totals=totals.ravel())
+            for j, (name, _, _, _) in enumerate(jobs)]
+
+
+def _run_pool(grid, s, ah, aw, jobs, workers, processes, progress):
+    """Measure every (image, block) task on a process or thread pool; per-image sums."""
+    counts = [np.zeros((grid.n_rows, grid.n_cols), np.int64) for _ in jobs]
+    sums = [{st: np.zeros((grid.n_rows, grid.n_cols)) for st in stains}
+            for _, _, _, stains in jobs]
+    blocks = plan_blocks(grid, s, ah, aw, workers, max(1, len(jobs)))
+    # Interleave images so the pool never drains between them.
+    tasks = [(j, b) for b in blocks for j in range(len(jobs))]
+    if not tasks:
+        return counts, sums
+    n = min(workers, len(tasks))
+    if processes:
+        specs = [(src.path, src.scene, m, stains) for _, src, m, stains in jobs]
+        pool = ProcessPoolExecutor(max_workers=n, mp_context=mp.get_context("spawn"),
+                                   initializer=_worker_init, initargs=(grid, s, specs))
+        submit = lambda j, b: pool.submit(_worker_block, j, b)  # noqa: E731
+    else:
+        pool = ThreadPoolExecutor(max_workers=n)
+
+        def one(j, b):
+            _, src, m, stains = jobs[j]
+            return j, b, _measure_block(src, m, stains, grid, s, b)
+
+        submit = lambda j, b: pool.submit(one, j, b)  # noqa: E731
+    try:
+        futures = [submit(j, b) for j, b in tasks]
+        for done, fut in enumerate(as_completed(futures), 1):
+            j, _, res = fut.result()
+            if res is not None:
+                rows, cols, c, sm = res
+                idx = np.ix_(rows, cols)
+                counts[j][idx] += c
+                for st, v in sm.items():
+                    sums[j][st][idx] += v
+            if progress is not None:
+                progress(done, len(tasks))
+    except BaseException:
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    pool.shutdown(wait=True)
+    return counts, sums
+
+
+# ─── Heat map ────────────────────────────────────────────────────────────────
+
+def tile_values(grid: Grid, measurement: TileMeasurement, stain) -> np.ndarray:
+    """Per-tile means as a (n_rows, n_cols) array; NaN where not measured or empty."""
+    values = measurement.mean(stain).reshape(grid.n_rows, grid.n_cols).astype(np.float64)
+    values[~grid.keep] = np.nan
+    return values
+
+
+def value_limits(values, lo_pct=1.0, hi_pct=99.0) -> tuple[float, float]:
+    """Robust colour limits (percentiles of the finite values); (0, 1) if there are none."""
+    finite = np.asarray(values)[np.isfinite(values)]
+    if not finite.size:
+        return 0.0, 1.0
+    lo, hi = (float(v) for v in np.percentile(finite, (lo_pct, hi_pct)))
+    if hi <= lo:
+        hi = lo + (abs(lo) * 1e-6 or 1e-6)
+    return lo, hi
+
+
+def heatmap_rgba(values, colormap, limits=None, alpha=0.75) -> np.ndarray:
+    """Colour per-tile values: (rows, cols, 4) float32 RGBA, NaN tiles transparent.
+
+    ``colormap`` maps an array of 0-1 values to (N, 4) RGBA (a napari Colormap's
+    ``map``).
+    """
+    values = np.asarray(values, dtype=np.float64)
+    lo, hi = limits or value_limits(values)
+    norm = np.clip((values - lo) / (hi - lo), 0.0, 1.0)
+    finite = np.isfinite(values)
+    rgba = np.zeros(values.shape + (4,), np.float32)
+    if finite.any():
+        rgba[finite] = np.asarray(colormap(norm[finite]), dtype=np.float32)[:, :4]
+        rgba[finite, 3] = alpha
+    return rgba
 
 
 # ─── CSV ─────────────────────────────────────────────────────────────────────

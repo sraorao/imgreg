@@ -19,7 +19,7 @@ from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
     QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea, QSlider,
-    QTextEdit, QVBoxLayout, QWidget,
+    QSpinBox, QTextEdit, QVBoxLayout, QWidget,
 )
 from superqt.utils import ensure_main_thread
 
@@ -28,8 +28,9 @@ from imgreg.export import (
     save_affine, save_landmarks, save_session,
 )
 from imgreg.grid import (
-    DEFAULT_ANALYSIS_UM, DEFAULT_TILE_UM, default_stains, grid_tissue_mask, make_grid,
-    measure_grid, stain_options, write_csv,
+    DEFAULT_ANALYSIS_UM, DEFAULT_TILE_UM, available_cpus, default_stains, grid_tissue_mask,
+    heatmap_rgba, make_grid, measure_grid, stain_options, stain_unit, tile_values, value_limits,
+    write_csv,
 )
 from imgreg.io import FILE_FILTER, ImageSource, open_image
 from imgreg.nuclei import fine_align
@@ -41,6 +42,8 @@ from imgreg.registration import (
 REF_LM_COLOR = "cyan"
 MOV_LM_COLOR = "red"
 GRID_COLOR = "yellow"
+HEATMAP_COLORMAP = "inferno"
+HEATMAP_OFF = "(off)"
 
 
 @dataclass
@@ -112,6 +115,8 @@ class RegistrationWidget(QWidget):
         self._last_dir = str(Path.cwd())
         self.grid = None
         self._grid_layers = []
+        self._results = []          # [(label, grid, TileMeasurement, stain)] of the last Measure
+        self._heat_layer = None
         self._build_ui()
         self._refresh_controls()
 
@@ -238,6 +243,11 @@ class RegistrationWidget(QWidget):
         self.analysis_spin.setToolTip(
             "Resolution the tile means are computed at (0 = full resolution)")
         gform.addRow("Analysis resolution", self.analysis_spin)
+        self.cpu_spin = QSpinBox()
+        self.cpu_spin.setRange(1, available_cpus())
+        self.cpu_spin.setValue(available_cpus())
+        self.cpu_spin.setToolTip("Worker processes used to measure the tiles")
+        gform.addRow("CPUs", self.cpu_spin)
         gl.addLayout(gform)
         self.tissue_only = QCheckBox("Tissue tiles only")
         self.tissue_only.setChecked(True)
@@ -256,6 +266,14 @@ class RegistrationWidget(QWidget):
         self.measure_btn = QPushButton("Measure && Export CSV…")
         self.measure_btn.clicked.connect(self._on_measure)
         gl.addWidget(self.measure_btn)
+        self.heat_combo = QComboBox()
+        self.heat_combo.setToolTip("Colour the grid by the mean of this image and stain")
+        self.heat_combo.currentIndexChanged.connect(self._on_heatmap_changed)
+        gl.addWidget(_row(QLabel("Heat map"), self.heat_combo))
+        self.heat_legend = QLabel("")
+        self.heat_legend.setVisible(False)
+        self.heat_range_label = QLabel("")
+        gl.addWidget(_row(self.heat_legend, self.heat_range_label))
         lay.addWidget(grid_box)
 
         # Files
@@ -362,6 +380,7 @@ class RegistrationWidget(QWidget):
         self.create_grid_btn.setEnabled(idle and self.reference is not None)
         self.clear_grid_btn.setEnabled(idle and self.grid is not None)
         self.measure_btn.setEnabled(idle and self.grid is not None)
+        self.heat_combo.setEnabled(bool(self._results))
         self.stain_list.setEnabled(has and idle)
         self.load_session_btn.setEnabled(idle)
         self.add_btn.setEnabled(idle)
@@ -923,11 +942,80 @@ class RegistrationWidget(QWidget):
                     if self.stain_list.item(i).checkState() == Qt.CheckState.Checked]
 
     def _clear_grid(self):
+        self._clear_heatmap()
         for layer in self._grid_layers:
             if layer in self.viewer.layers:
                 self.viewer.layers.remove(layer)
         self._grid_layers = []
         self.grid = None
+
+    def _clear_heatmap(self):
+        """Forget the last measurement and remove its heat map."""
+        self._results = []
+        with _blocked(self.heat_combo):
+            self.heat_combo.clear()
+        self._show_heatmap(None)
+
+    def _set_results(self, grid, measured):
+        """Offer every measured (image, stain) as a heat map; show the first."""
+        self._results = [(f"{m.name} — {stain}", grid, m, stain)
+                         for m in measured for stain in m.sums]
+        with _blocked(self.heat_combo):
+            self.heat_combo.clear()
+            self.heat_combo.addItems([HEATMAP_OFF] + [r[0] for r in self._results])
+            self.heat_combo.setCurrentIndex(1 if self._results else 0)
+        self._on_heatmap_changed(self.heat_combo.currentIndex())
+
+    def _on_heatmap_changed(self, index):
+        i = index - 1                                   # item 0 is "(off)"
+        self._show_heatmap(self._results[i] if 0 <= i < len(self._results) else None)
+        self._refresh_controls()
+
+    def _show_heatmap(self, result):
+        """Colour the grid by one (image, stain) result, or go back to the plain grid."""
+        from napari.layers import Image
+        from napari.utils.colormaps import ensure_colormap
+
+        if self._heat_layer is not None and self._heat_layer in self.viewer.layers:
+            self.viewer.layers.remove(self._heat_layer)
+        self._heat_layer = None
+        tint, outline, ids = (self._grid_layers + [None, None, None])[:3]
+        if result is None or result[1] is not self.grid or tint is None:
+            if tint is not None:
+                tint.visible = True
+                ids.features = ids.features.assign(value=np.nan)
+                ids.text.string = "{tile}"
+            self.heat_legend.setVisible(False)
+            self.heat_range_label.setText("")
+            return
+        label, grid, m, stain = result
+        values = tile_values(grid, m, stain)
+        lo, hi = value_limits(values)
+        cmap = ensure_colormap(HEATMAP_COLORMAP)
+        rgba = heatmap_rgba(values, cmap.map, (lo, hi))
+        self._heat_layer = Image(
+            rgba, rgb=True, name=f"Heat map: {label}", blending="translucent",
+            scale=(grid.tile_px, grid.tile_px),
+            translate=(grid.tile_px / 2 - 0.5, grid.tile_px / 2 - 0.5))
+        # Below the grid lines, so the tile edges stay visible.
+        self.viewer.layers.insert(self.viewer.layers.index(outline), self._heat_layer)
+        tint.visible = False
+        kept = grid.kept_tiles()
+        ids.features = ids.features.assign(value=[values[r, c] for r, c in kept])
+        ids.text.string = "{tile}: {value:.4g}"
+        self._set_legend(cmap, lo, hi, stain_unit(stain))
+
+    def _set_legend(self, cmap, lo, hi, unit):
+        from qtpy.QtGui import QImage, QPixmap
+
+        w, h = 160, 12
+        ramp = (np.asarray(cmap.map(np.linspace(0, 1, w)))[:, :4] * 255).astype(np.uint8)
+        img = np.ascontiguousarray(np.broadcast_to(ramp[None], (h, w, 4)))
+        qimg = QImage(img.data, w, h, 4 * w, QImage.Format.Format_RGBA8888).copy()
+        self.heat_legend.setPixmap(QPixmap.fromImage(qimg))
+        self.heat_legend.setToolTip(f"{lo:.4g} – {hi:.4g} {unit} (1st–99th percentile)")
+        self.heat_range_label.setText(f"{lo:.4g}  →  {hi:.4g} {unit}")
+        self.heat_legend.setVisible(True)
 
     def _on_clear_grid(self):
         self._clear_grid()
@@ -1025,6 +1113,7 @@ class RegistrationWidget(QWidget):
         if not path.lower().endswith(".csv"):
             path += ".csv"
         analysis_um = self.analysis_spin.value()
+        cpus = self.cpu_spin.value()
         last = [-1]
 
         def progress(done, total):
@@ -1034,13 +1123,14 @@ class RegistrationWidget(QWidget):
                 self._status(f"Measuring tiles: {pct}%")
 
         def run():
-            measured = measure_grid(grid, jobs, analysis_um, progress=progress)
-            return write_csv(path, grid, measured)
+            measured = measure_grid(grid, jobs, analysis_um, progress=progress, workers=cpus)
+            return measured, write_csv(path, grid, measured)
 
-        def done(n_rows):
+        def done(result):
+            measured, n_rows = result
             res = "full resolution" if analysis_um <= 0 else f"{analysis_um:g} µm/px"
             lines = [f"Grid intensities: {grid.n_kept} tiles of {grid.tile_um:g} µm, "
-                     f"measured at {res}", ""]
+                     f"measured at {res} on {cpus} CPU{'s' if cpus > 1 else ''}", ""]
             lines += [f"  {name}: {', '.join(stains)}" for name, _, _, stains in jobs]
             if skipped:
                 lines += ["", "Skipped (not registered): " + ", ".join(skipped)]
@@ -1049,6 +1139,8 @@ class RegistrationWidget(QWidget):
             lines += ["", f"{n_rows} rows written to {path}"]
             self.summary.setPlainText("\n".join(lines))
             self._status(f"Wrote {n_rows} rows to {Path(path).name}")
+            if self.grid is grid:
+                self._set_results(grid, measured)
 
         self._run("Measure", run, done)
 
