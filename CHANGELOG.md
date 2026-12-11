@@ -10,17 +10,24 @@ All notable changes to this project are documented here.
     optionally restricted to tiles with tissue.
   - Per-image stain choice: Haematoxylin / Eosin / DAB optical density by
     colour deconvolution, raw Red / Green / Blue, or any fluorescence channel.
-  - Mean intensity per tile for the reference and every registered image,
-    computed in the reference frame at an adjustable resolution (default
+  - Mean intensity per tile for the ticked images and stains, computed in the reference frame at an adjustable resolution (default
     1 µm/px).
   - Exported as a long-format CSV with tile bounds (px and µm),
     tissue_fraction, n_pixels and coverage.
   - Sessions keep the stain choices and grid settings.
-- After **Measure**, the grid is drawn as a heat map of the tile means.
-  - A selector chooses the image × stain to show, or `(off)`.
-  - A colour-bar legend shows the 1st–99th percentile range.
+- The grid panel's **Measure** list shows every image with its stains as
+  checkable rows, so the images and stains are chosen in one place.
+  - Ticking an image ticks its usual stains; stains can be ticked one by one.
+    Nothing is ticked until you tick it.
+  - Unregistered images are greyed out.
+- **Measure** measures only the ticked stains, and makes one
+  `Heat map: <image> — <stain>` layer per image × stain.
+  - The first new layer is shown; the others are hidden.
+  - Measuring the same image × stain again replaces its layer.
+  - Selecting a heat-map layer shows its colour bar (1st–99th percentile) in
+    the panel and puts its values on the Grid IDs labels.
   - Empty and non-tissue tiles stay transparent.
-  - The Grid IDs labels show each tile's value.
+- **Export CSV…** writes the tile means of every heat-map layer to one CSV.
 - The grid measurement runs on all CPUs, set by a **CPUs** control:
   - Large jobs go to a spawned process pool. Each worker reopens the image files
     from their paths, and dask runs single-threaded in each worker.

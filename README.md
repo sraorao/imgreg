@@ -84,26 +84,30 @@ all of them.
      reference are dropped.
    - Measured tiles are tinted yellow. The hidden **Grid IDs** layer labels
      each tile `r<row>_c<col>`.
-2. Select each image and tick the stains to measure in it:
-   - **RGB brightfield**: Haematoxylin, Eosin and DAB, as optical density from
-     Ruifrok–Johnston colour deconvolution (skimage `rgb2hed`). Higher means
-     more stain. Red, Green and Blue are also offered as raw values.
-     Haematoxylin and Eosin are ticked by default.
-   - **Fluorescence / multichannel**: each channel by name, as raw pixel
-     values. All channels are ticked by default.
-3. Click **Measure & Export CSV…**.
-   - The reference and every registered moving image are measured.
-     Unregistered images are skipped and listed in the summary.
+2. Under **Measure**, tick what to measure. Each image is a row (the reference
+   is marked ★) with its stains underneath:
+   - Ticking an image ticks its usual stains: Haematoxylin and Eosin for
+     brightfield, every channel for fluorescence. You can also tick or untick
+     stains one by one. Nothing is ticked to start with.
+   - **RGB brightfield** stains: Haematoxylin, Eosin and DAB, as optical
+     density from Ruifrok–Johnston colour deconvolution (skimage `rgb2hed`).
+     Higher means more stain. Red, Green and Blue are also offered as raw
+     values.
+   - **Fluorescence / multichannel**: each channel by name, as raw pixel values.
+   - Images that aren't registered yet are greyed out.
+3. Click **Measure**. Only the ticked stains are measured.
    - Each moving image is resampled through its registration, so a tile covers
      the same tissue in every image.
-4. When it finishes, the grid becomes a **heat map** of the tile means
-   (inferno colour map; empty and non-tissue tiles stay clear).
-   - The **Heat map** selector switches between every measured image × stain,
-     or `(off)`.
-   - The legend shows the colour range: the 1st–99th percentile of the tile
-     means.
-   - The **Grid IDs** layer (hidden by default) labels each tile with its
-     value.
+   - Each image × stain becomes its own **`Heat map: <image> — <stain>`**
+     layer (inferno colour map; empty and non-tissue tiles stay clear). The
+     first is shown and the rest are hidden; use the eye icons to switch.
+   - Measuring the same image × stain again replaces its layer. Delete a heat
+     map like any other layer.
+4. Select a heat-map layer in the layer list to see its colour bar and range
+   (1st–99th percentile of the tile means) in the panel. The **Grid IDs**
+   layer (hidden by default) then labels each tile with that layer's value.
+5. Click **Export CSV…** to write the tile means of every heat-map layer to
+   one CSV.
 
 **Analysis resolution** (default 1 µm/px; 0 = full resolution) sets the pixel
 size the tile means are computed at. It is read from the nearest pyramid

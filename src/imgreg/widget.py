@@ -18,8 +18,8 @@ from napari.qt.threading import thread_worker
 from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
-    QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea, QSlider,
-    QSpinBox, QTextEdit, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QListWidget, QMessageBox, QPushButton, QScrollArea, QSlider,
+    QSpinBox, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 from superqt.utils import ensure_main_thread
 
@@ -28,9 +28,9 @@ from imgreg.export import (
     save_affine, save_landmarks, save_session,
 )
 from imgreg.grid import (
-    DEFAULT_ANALYSIS_UM, DEFAULT_TILE_UM, available_cpus, default_stains, grid_tissue_mask,
-    heatmap_rgba, make_grid, measure_grid, stain_options, stain_unit, tile_values, value_limits,
-    write_csv,
+    DEFAULT_ANALYSIS_UM, DEFAULT_TILE_UM, Grid, TileMeasurement, available_cpus, default_stains,
+    grid_tissue_mask, heatmap_rgba, make_grid, measure_grid, stain_options, stain_unit,
+    tile_values, value_limits, write_csv,
 )
 from imgreg.io import FILE_FILTER, ImageSource, open_image
 from imgreg.nuclei import fine_align
@@ -43,7 +43,8 @@ REF_LM_COLOR = "cyan"
 MOV_LM_COLOR = "red"
 GRID_COLOR = "yellow"
 HEATMAP_COLORMAP = "inferno"
-HEATMAP_OFF = "(off)"
+CHECKED, UNCHECKED, PARTIAL = (Qt.CheckState.Checked, Qt.CheckState.Unchecked,
+                               Qt.CheckState.PartiallyChecked)
 
 
 @dataclass
@@ -65,7 +66,7 @@ class Entry:
     mov_lm: object = None
     summary: str = ""
     opacity: float = 0.7
-    #: Stains to measure per grid tile; None means :func:`imgreg.grid.default_stains`.
+    #: Stains ticked for measuring per grid tile (None: none yet).
     stains: list | None = None
 
     @property
@@ -82,15 +83,30 @@ class Entry:
         return self.src.reg_image(self.modality, self.channel, self.px_um)
 
     def chosen_stains(self) -> list[str]:
-        options = stain_options(self.src)
-        chosen = default_stains(self.src, self.modality) if self.stains is None else self.stains
-        return [s for s in options if s in chosen]
+        chosen = set(self.stains or ())
+        return [s for s in stain_options(self.src) if s in chosen]
 
     def clear_registration(self):
         self.coarse = None
         self.fine = None
         self.fine_source = None
         self.summary = ""
+
+
+@dataclass
+class HeatMap:
+    """One measured (image, stain): its heat-map layer and the numbers behind it."""
+
+    layer: object
+    grid: Grid
+    measurement: TileMeasurement        # this stain only
+    stain: str
+    values: np.ndarray                  # (n_rows, n_cols) tile means, NaN where none
+    limits: tuple
+
+    @property
+    def label(self) -> str:
+        return f"{self.measurement.name} — {self.stain}"
 
 
 def _row(*widgets) -> QWidget:
@@ -115,10 +131,13 @@ class RegistrationWidget(QWidget):
         self._last_dir = str(Path.cwd())
         self.grid = None
         self._grid_layers = []
-        self._results = []          # [(label, grid, TileMeasurement, stain)] of the last Measure
-        self._heat_layer = None
+        self._heatmaps: dict[tuple[str, str], HeatMap] = {}     # (image, stain) -> heat map
+        self._legend_hm: HeatMap | None = None
+        self._tree_order: list[Entry] = []      # the entry of each top-level row of measure_tree
         self._build_ui()
         self._refresh_controls()
+        viewer.layers.events.removed.connect(self._on_layer_removed)
+        viewer.layers.selection.events.active.connect(self._on_active_layer)
 
     # ── UI ───────────────────────────────────────────────────────────────
 
@@ -258,18 +277,27 @@ class RegistrationWidget(QWidget):
         self.create_grid_btn.clicked.connect(self._on_create_grid)
         self.clear_grid_btn.clicked.connect(self._on_clear_grid)
         gl.addWidget(_row(self.create_grid_btn, self.clear_grid_btn))
-        gl.addWidget(QLabel("Stains to measure in the selected image"))
-        self.stain_list = QListWidget()
-        self.stain_list.setMaximumHeight(110)
-        self.stain_list.itemChanged.connect(self._on_stain_toggled)
-        gl.addWidget(self.stain_list)
-        self.measure_btn = QPushButton("Measure && Export CSV…")
+        gl.addWidget(QLabel("Measure: tick images and their stains"))
+        self.measure_tree = QTreeWidget()
+        self.measure_tree.setHeaderHidden(True)
+        self.measure_tree.setMinimumHeight(90)
+        self.measure_tree.setMaximumHeight(220)
+        self.measure_tree.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.measure_tree.setToolTip(
+            "Tick an image to measure its usual stains, or tick stains one by one.\n"
+            "Images not registered yet cannot be measured.")
+        self.measure_tree.itemChanged.connect(self._on_measure_item_changed)
+        gl.addWidget(self.measure_tree)
+        self.measure_btn = QPushButton("Measure")
+        self.measure_btn.setToolTip("Measure the ticked stains; each makes a heat-map layer")
         self.measure_btn.clicked.connect(self._on_measure)
-        gl.addWidget(self.measure_btn)
-        self.heat_combo = QComboBox()
-        self.heat_combo.setToolTip("Colour the grid by the mean of this image and stain")
-        self.heat_combo.currentIndexChanged.connect(self._on_heatmap_changed)
-        gl.addWidget(_row(QLabel("Heat map"), self.heat_combo))
+        self.export_csv_btn = QPushButton("Export CSV…")
+        self.export_csv_btn.setToolTip("Write the tile means of every heat-map layer to a CSV")
+        self.export_csv_btn.clicked.connect(self._on_export_csv)
+        gl.addWidget(_row(self.measure_btn, self.export_csv_btn))
+        self.heat_title = QLabel("")
+        self.heat_title.setWordWrap(True)
+        gl.addWidget(self.heat_title)
         self.heat_legend = QLabel("")
         self.heat_legend.setVisible(False)
         self.heat_range_label = QLabel("")
@@ -354,6 +382,7 @@ class RegistrationWidget(QWidget):
         self.image_list.blockSignals(False)
         if self.entries:
             self.image_list.setCurrentRow(min(max(row, 0), len(self.entries) - 1))
+        self._fill_measure_tree()
 
     def _refresh_controls(self):
         e = self.current()
@@ -379,9 +408,9 @@ class RegistrationWidget(QWidget):
         self.save_session_btn.setEnabled(idle and bool(self.entries))
         self.create_grid_btn.setEnabled(idle and self.reference is not None)
         self.clear_grid_btn.setEnabled(idle and self.grid is not None)
+        self.measure_tree.setEnabled(idle and self.reference is not None)
         self.measure_btn.setEnabled(idle and self.grid is not None)
-        self.heat_combo.setEnabled(bool(self._results))
-        self.stain_list.setEnabled(has and idle)
+        self.export_csv_btn.setEnabled(idle and bool(self._heatmaps))
         self.load_session_btn.setEnabled(idle)
         self.add_btn.setEnabled(idle)
 
@@ -620,7 +649,6 @@ class RegistrationWidget(QWidget):
         finally:
             for w in widgets:
                 w.blockSignals(False)
-        self._fill_stain_list()
         self._show_landmarks_of(self.current_moving())
         self._refresh_controls()
 
@@ -655,7 +683,6 @@ class RegistrationWidget(QWidget):
         e = self.current()
         if e is not None:
             e.modality = text
-            self._fill_stain_list()
             self._refresh_controls()
 
     def _on_channel_changed(self, index):
@@ -920,90 +947,164 @@ class RegistrationWidget(QWidget):
 
     # ── grid and stain intensity ─────────────────────────────────────────
 
-    def _fill_stain_list(self):
-        e = self.current()
-        with _blocked(self.stain_list):
-            self.stain_list.clear()
-            if e is None:
-                return
-            chosen = set(e.chosen_stains())
-            for name in stain_options(e.src):
-                item = QListWidgetItem(name)
-                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                item.setCheckState(Qt.CheckState.Checked if name in chosen
-                                   else Qt.CheckState.Unchecked)
-                self.stain_list.addItem(item)
+    def _measure_entries(self) -> list[Entry]:
+        """Reference first, then the other images in list order."""
+        ref = self.reference
+        return ([ref] if ref is not None else []) + [e for e in self.entries if e is not ref]
 
-    def _on_stain_toggled(self, _item=None):
-        e = self.current()
-        if e is None:
-            return
-        e.stains = [self.stain_list.item(i).text() for i in range(self.stain_list.count())
-                    if self.stain_list.item(i).checkState() == Qt.CheckState.Checked]
+    def _measurable(self, e: Entry) -> bool:
+        return e is self.reference or e.fit() is not None
+
+    def _fill_measure_tree(self):
+        """One checkable row per image, its stain options as checkable children."""
+        tree = self.measure_tree
+        known = {id(e) for e in self._tree_order}
+        opened = {id(e) for i, e in enumerate(self._tree_order)
+                  if i < tree.topLevelItemCount() and tree.topLevelItem(i).isExpanded()}
+        with _blocked(tree):
+            tree.clear()
+            self._tree_order = self._measure_entries()
+            for e in self._tree_order:
+                ok = self._measurable(e)
+                label = ("★ " if e is self.reference else "") + e.name
+                top = QTreeWidgetItem([label if ok else f"{label}  (not registered)"])
+                flags = (Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable if ok
+                         else Qt.ItemFlag.NoItemFlags)
+                top.setFlags(flags)
+                top.setToolTip(0, e.src.path or e.name)
+                chosen = e.chosen_stains()
+                for stain in stain_options(e.src):
+                    child = QTreeWidgetItem([stain])
+                    child.setFlags(flags | Qt.ItemFlag.ItemNeverHasChildren)
+                    child.setCheckState(0, CHECKED if stain in chosen else UNCHECKED)
+                    top.addChild(child)
+                top.setCheckState(0, self._image_state(top))
+                tree.addTopLevelItem(top)
+                top.setExpanded(id(e) in opened or (id(e) not in known and bool(chosen)))
+
+    @staticmethod
+    def _image_state(top) -> Qt.CheckState:
+        ticked = sum(top.child(i).checkState(0) == CHECKED for i in range(top.childCount()))
+        return UNCHECKED if ticked == 0 else CHECKED if ticked == top.childCount() else PARTIAL
+
+    def _on_measure_item_changed(self, item, _column=0):
+        tree = self.measure_tree
+        top = item.parent() or item
+        e = self._tree_order[tree.indexOfTopLevelItem(top)]
+        with _blocked(tree):
+            if item is top:
+                options = stain_options(e.src)
+                if item.checkState(0) == UNCHECKED:
+                    e.stains = []
+                elif e.chosen_stains():         # some ticked: tick the rest
+                    e.stains = list(options)
+                else:                           # none ticked: the usual stains for the image
+                    e.stains = default_stains(e.src, e.modality) or list(options)
+                for i in range(top.childCount()):
+                    child = top.child(i)
+                    child.setCheckState(0, CHECKED if child.text(0) in e.stains else UNCHECKED)
+                top.setExpanded(bool(e.stains))
+            else:
+                e.stains = [top.child(i).text(0) for i in range(top.childCount())
+                            if top.child(i).checkState(0) == CHECKED]
+            top.setCheckState(0, self._image_state(top))
 
     def _clear_grid(self):
-        self._clear_heatmap()
+        self._clear_heatmaps()
         for layer in self._grid_layers:
             if layer in self.viewer.layers:
                 self.viewer.layers.remove(layer)
         self._grid_layers = []
         self.grid = None
 
-    def _clear_heatmap(self):
-        """Forget the last measurement and remove its heat map."""
-        self._results = []
-        with _blocked(self.heat_combo):
-            self.heat_combo.clear()
-        self._show_heatmap(None)
+    def _clear_heatmaps(self):
+        for hm in list(self._heatmaps.values()):
+            if hm.layer in self.viewer.layers:
+                self.viewer.layers.remove(hm.layer)
+        self._heatmaps.clear()
+        self._show_legend(None)
 
-    def _set_results(self, grid, measured):
-        """Offer every measured (image, stain) as a heat map; show the first."""
-        self._results = [(f"{m.name} — {stain}", grid, m, stain)
-                         for m in measured for stain in m.sums]
-        with _blocked(self.heat_combo):
-            self.heat_combo.clear()
-            self.heat_combo.addItems([HEATMAP_OFF] + [r[0] for r in self._results])
-            self.heat_combo.setCurrentIndex(1 if self._results else 0)
-        self._on_heatmap_changed(self.heat_combo.currentIndex())
+    def _heatmap_of(self, layer) -> HeatMap | None:
+        return next((hm for hm in self._heatmaps.values() if hm.layer is layer), None)
 
-    def _on_heatmap_changed(self, index):
-        i = index - 1                                   # item 0 is "(off)"
-        self._show_heatmap(self._results[i] if 0 <= i < len(self._results) else None)
-        self._refresh_controls()
-
-    def _show_heatmap(self, result):
-        """Colour the grid by one (image, stain) result, or go back to the plain grid."""
+    def _add_heatmaps(self, grid, measured):
+        """One heat-map layer per measured (image, stain); show the first, hide the rest."""
         from napari.layers import Image
         from napari.utils.colormaps import ensure_colormap
 
-        if self._heat_layer is not None and self._heat_layer in self.viewer.layers:
-            self.viewer.layers.remove(self._heat_layer)
-        self._heat_layer = None
-        tint, outline, ids = (self._grid_layers + [None, None, None])[:3]
-        if result is None or result[1] is not self.grid or tint is None:
-            if tint is not None:
-                tint.visible = True
+        tint, outline = self._grid_layers[:2]
+        cmap = ensure_colormap(HEATMAP_COLORMAP)
+        new = []
+        for m in measured:
+            for stain in m.sums:
+                single = TileMeasurement(m.name, {stain: m.sums[stain]}, m.counts, m.totals)
+                values = tile_values(grid, single, stain)
+                limits = value_limits(values)
+                layer = Image(
+                    heatmap_rgba(values, cmap.map, limits), rgb=True,
+                    name=f"Heat map: {m.name} — {stain}", blending="translucent",
+                    scale=(grid.tile_px, grid.tile_px),
+                    translate=(grid.tile_px / 2 - 0.5, grid.tile_px / 2 - 0.5), visible=False)
+                new.append(HeatMap(layer, grid, single, stain, values, limits))
+        if not new:
+            return
+        for key in [(hm.measurement.name, hm.stain) for hm in new]:
+            old = self._heatmaps.pop(key, None)         # measured again: replace
+            if old is not None and old.layer in self.viewer.layers:
+                self.viewer.layers.remove(old.layer)
+        for hm in self._heatmaps.values():
+            hm.layer.visible = False
+        for hm in new:
+            self._heatmaps[(hm.measurement.name, hm.stain)] = hm
+        # Under the grid lines, so tile edges stay visible; first result on top.
+        for hm in reversed(new):
+            self.viewer.layers.insert(self.viewer.layers.index(outline), hm.layer)
+        new[0].layer.visible = True
+        tint.visible = False
+        self.viewer.layers.selection.active = new[0].layer
+        self._show_legend(new[0])
+
+    def _on_active_layer(self, _event=None):
+        hm = self._heatmap_of(self.viewer.layers.selection.active)
+        if hm is not None:
+            self._show_legend(hm)
+
+    def _on_layer_removed(self, event):
+        layer = event.value
+        for key, hm in list(self._heatmaps.items()):
+            if hm.layer is layer:
+                del self._heatmaps[key]
+        if self._legend_hm is not None and self._legend_hm.layer is layer:
+            rest = [hm for hm in self._heatmaps.values() if hm.layer in self.viewer.layers]
+            # The top-most remaining heat map, if any.
+            self._show_legend(max(rest, key=lambda hm: self.viewer.layers.index(hm.layer))
+                              if rest else None)
+        if not self._heatmaps and self._grid_layers and self._grid_layers[0] in self.viewer.layers:
+            self._grid_layers[0].visible = True
+        self._refresh_controls()
+
+    def _show_legend(self, hm: HeatMap | None):
+        """Colour bar, range and tile labels of one heat map (None: hide them)."""
+        from napari.utils.colormaps import ensure_colormap
+
+        self._legend_hm = hm
+        ids = self._grid_layers[2] if len(self._grid_layers) == 3 else None
+        if hm is None or hm.grid is not self.grid:
+            self._legend_hm = None
+            if ids is not None and ids in self.viewer.layers:
                 ids.features = ids.features.assign(value=np.nan)
                 ids.text.string = "{tile}"
+            self.heat_title.setText("")
             self.heat_legend.setVisible(False)
             self.heat_range_label.setText("")
             return
-        label, grid, m, stain = result
-        values = tile_values(grid, m, stain)
-        lo, hi = value_limits(values)
-        cmap = ensure_colormap(HEATMAP_COLORMAP)
-        rgba = heatmap_rgba(values, cmap.map, (lo, hi))
-        self._heat_layer = Image(
-            rgba, rgb=True, name=f"Heat map: {label}", blending="translucent",
-            scale=(grid.tile_px, grid.tile_px),
-            translate=(grid.tile_px / 2 - 0.5, grid.tile_px / 2 - 0.5))
-        # Below the grid lines, so the tile edges stay visible.
-        self.viewer.layers.insert(self.viewer.layers.index(outline), self._heat_layer)
-        tint.visible = False
-        kept = grid.kept_tiles()
-        ids.features = ids.features.assign(value=[values[r, c] for r, c in kept])
-        ids.text.string = "{tile}: {value:.4g}"
-        self._set_legend(cmap, lo, hi, stain_unit(stain))
+        if ids is not None:
+            ids.features = ids.features.assign(
+                value=[hm.values[r, c] for r, c in hm.grid.kept_tiles()])
+            ids.text.string = "{tile}: {value:.4g}"
+        lo, hi = hm.limits
+        self.heat_title.setText(f"Heat map: {hm.label}")
+        self._set_legend(ensure_colormap(HEATMAP_COLORMAP), lo, hi, stain_unit(hm.stain))
 
     def _set_legend(self, cmap, lo, hi, unit):
         from qtpy.QtGui import QImage, QPixmap
@@ -1092,26 +1193,15 @@ class RegistrationWidget(QWidget):
         grid, ref = self.grid, self.reference
         if grid is None or ref is None:
             return
-        jobs, skipped, unstained = [], [], []
-        for e in [ref] + [x for x in self.entries if x is not ref]:
-            if e is not ref and e.fit() is None:
-                skipped.append(e.name)
-                continue
+        jobs = []
+        for e in self._measure_entries():
             stains = e.chosen_stains()
-            if not stains:
-                unstained.append(e.name)
-                continue
-            combined = np.eye(3) if e is ref else e.world_affine()
-            jobs.append((e.name, e.src, combined, stains))
+            if stains and self._measurable(e):
+                combined = np.eye(3) if e is ref else e.world_affine()
+                jobs.append((e.name, e.src, combined, stains))
         if not jobs:
-            self._status("Nothing to measure: tick at least one stain on a registered image")
+            self._status("Nothing to measure: tick an image or its stains under 'Measure'")
             return
-        default = f"{Path(ref.name).stem.replace('.ome', '')}_grid_intensity.csv"
-        path = self._ask_path(True, "Export grid intensities", default, "CSV (*.csv)")
-        if not path:
-            return
-        if not path.lower().endswith(".csv"):
-            path += ".csv"
         analysis_um = self.analysis_spin.value()
         cpus = self.cpu_spin.value()
         last = [-1]
@@ -1123,26 +1213,42 @@ class RegistrationWidget(QWidget):
                 self._status(f"Measuring tiles: {pct}%")
 
         def run():
-            measured = measure_grid(grid, jobs, analysis_um, progress=progress, workers=cpus)
-            return measured, write_csv(path, grid, measured)
+            return measure_grid(grid, jobs, analysis_um, progress=progress, workers=cpus)
 
-        def done(result):
-            measured, n_rows = result
+        def done(measured):
+            if self.grid is not grid:
+                return
+            self._add_heatmaps(grid, measured)
             res = "full resolution" if analysis_um <= 0 else f"{analysis_um:g} µm/px"
             lines = [f"Grid intensities: {grid.n_kept} tiles of {grid.tile_um:g} µm, "
                      f"measured at {res} on {cpus} CPU{'s' if cpus > 1 else ''}", ""]
             lines += [f"  {name}: {', '.join(stains)}" for name, _, _, stains in jobs]
-            if skipped:
-                lines += ["", "Skipped (not registered): " + ", ".join(skipped)]
-            if unstained:
-                lines += ["", "Skipped (no stain ticked): " + ", ".join(unstained)]
-            lines += ["", f"{n_rows} rows written to {path}"]
+            lines += ["", "Each image and stain is a 'Heat map: …' layer; select one to see "
+                      "its scale. Export CSV… writes them all."]
             self.summary.setPlainText("\n".join(lines))
-            self._status(f"Wrote {n_rows} rows to {Path(path).name}")
-            if self.grid is grid:
-                self._set_results(grid, measured)
+            n = sum(len(stains) for *_, stains in jobs)
+            self._status(f"Measured {n} heat map{'s' if n > 1 else ''}")
+            self._refresh_controls()
 
         self._run("Measure", run, done)
+
+    def _on_export_csv(self):
+        grid, ref = self.grid, self.reference
+        heatmaps = [hm for hm in self._heatmaps.values() if hm.grid is grid]
+        if grid is None or ref is None or not heatmaps:
+            return
+        default = f"{Path(ref.name).stem.replace('.ome', '')}_grid_intensity.csv"
+        path = self._ask_path(True, "Export grid intensities", default, "CSV (*.csv)")
+        if not path:
+            return
+        if not path.lower().endswith(".csv"):
+            path += ".csv"
+        try:
+            n_rows = write_csv(path, grid, [hm.measurement for hm in heatmaps])
+        except OSError as exc:
+            self._status(f"Could not write {Path(path).name}: {exc}")
+            return
+        self._status(f"Wrote {n_rows} rows ({len(heatmaps)} heat maps) to {Path(path).name}")
 
     # ── landmarks files ──────────────────────────────────────────────────
 
