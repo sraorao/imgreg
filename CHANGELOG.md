@@ -4,6 +4,48 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Added
+- Grid & stain intensity (`imgreg.grid` plus a widget panel):
+  - A square grid over the reference image (tile size in µm, default 250),
+    optionally restricted to tiles with tissue.
+  - Per-image stain choice: Haematoxylin / Eosin / DAB optical density by
+    colour deconvolution, raw Red / Green / Blue, or any fluorescence channel.
+  - Mean intensity per tile for the ticked images and stains, computed in the reference frame at an adjustable resolution (default
+    1 µm/px).
+  - Exported as a long-format CSV with tile bounds (px and µm),
+    tissue_fraction, n_pixels and coverage.
+  - Sessions keep the stain choices and grid settings.
+- The grid panel's **Measure** list shows every image with its stains as
+  checkable rows, so the images and stains are chosen in one place.
+  - Ticking an image ticks its usual stains; stains can be ticked one by one.
+    Nothing is ticked until you tick it.
+  - Unregistered images are greyed out.
+- **Measure** measures only the ticked stains, and makes one
+  `Heat map: <image> — <stain>` layer per image × stain.
+  - The first new layer is shown; the others are hidden.
+  - Measuring the same image × stain again replaces its layer.
+  - Selecting a heat-map layer shows its colour bar (1st–99th percentile) in
+    the panel and puts its values on the Grid IDs labels.
+  - Empty and non-tissue tiles stay transparent.
+- **Export CSV…** writes the tile means of every heat-map layer to one CSV.
+- The grid measurement runs on all CPUs, set by a **CPUs** control:
+  - Large jobs go to a spawned process pool. Each worker reopens the image files
+    from their paths, and dask runs single-threaded in each worker.
+  - Small jobs stay on up to 4 threads.
+  - Blocks shrink (1024 → 256 px) until every worker has several.
+  - A broken pool falls back to threads with a warning.
+  - Results are identical to the thread path.
+  - On a 16k × 16k slide, two images at full resolution: 35 s with 4 threads,
+    10 s on 20 processes.
+- `nuclei.hed_od()` returns all three Ruifrok–Johnston OD planes.
+  `haematoxylin_od()` now uses it.
+  - It evaluates skimage's `rgb2hed` formula in float32 with OpenCV: within
+    1e-5 of skimage, faster, and with no BLAS thread pool.
+  - Tile sums use `np.add.reduceat` per block instead of `np.bincount`.
+- `tissue_mask*()` take `outline=False` to keep every piece of tissue, not only
+  the largest.
+- `save_session(..., grid=...)` stores the grid settings.
+
 ### Changed
 - `scripts/install.sh` takes `--name NAME` to install into a differently named
   env (and passes it to `env create`), alongside `--dev`.

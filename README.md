@@ -73,6 +73,79 @@ confidence for automatic fits: a match score and margin for coarse, an
 enrichment over chance for fine. `LOW CONFIDENCE` means you should check the
 overlay.
 
+## Grid & stain intensity
+
+Once the images are registered, you can compare staining tile by tile across
+all of them.
+
+1. Set **Tile size** (default 250 µm, measured in the reference image) and click
+   **Create Grid**. This needs the reference image's pixel size.
+   - With **Tissue tiles only** (the default), tiles with no tissue in the
+     reference are dropped.
+   - Measured tiles are tinted yellow. The hidden **Grid IDs** layer labels
+     each tile `r<row>_c<col>`.
+2. Under **Measure**, tick what to measure. Each image is a row (the reference
+   is marked ★) with its stains underneath:
+   - Ticking an image ticks its usual stains: Haematoxylin and Eosin for
+     brightfield, every channel for fluorescence. You can also tick or untick
+     stains one by one. Nothing is ticked to start with.
+   - **RGB brightfield** stains: Haematoxylin, Eosin and DAB, as optical
+     density from Ruifrok–Johnston colour deconvolution (skimage `rgb2hed`).
+     Higher means more stain. Red, Green and Blue are also offered as raw
+     values.
+   - **Fluorescence / multichannel**: each channel by name, as raw pixel values.
+   - Images that aren't registered yet are greyed out.
+3. Click **Measure**. Only the ticked stains are measured.
+   - Each moving image is resampled through its registration, so a tile covers
+     the same tissue in every image.
+   - Each image × stain becomes its own **`Heat map: <image> — <stain>`**
+     layer (inferno colour map; empty and non-tissue tiles stay clear). The
+     first is shown and the rest are hidden; use the eye icons to switch.
+   - Measuring the same image × stain again replaces its layer. Delete a heat
+     map like any other layer.
+4. Select a heat-map layer in the layer list to see its colour bar and range
+   (1st–99th percentile of the tile means) in the panel. The **Grid IDs**
+   layer (hidden by default) then labels each tile with that layer's value.
+5. Click **Export CSV…** to write the tile means of every heat-map layer to
+   one CSV.
+
+**Analysis resolution** (default 1 µm/px; 0 = full resolution) sets the pixel
+size the tile means are computed at. It is read from the nearest pyramid
+level. Optical density is computed after downsampling, so on very
+heterogeneous tissue the means are slightly lower than at full resolution.
+Keep the same setting across a study.
+
+**CPUs** (default: all) sets how many worker processes measure the tiles.
+- Large jobs run in separate processes. Each one opens the image files itself
+  from their paths. Threads don't scale here, because dask's per-read
+  scheduling holds Python's global lock.
+- Small jobs (about 8 s of work or less) stay on threads, because starting the
+  processes would take longer than the work.
+- With hyperthreading, setting it to the number of physical cores is usually
+  just as fast.
+- When calling `imgreg.grid.measure_grid` from a script, put the call under
+  `if __name__ == "__main__":`. Without it, the worker processes can't start,
+  and it falls back to threads with a warning.
+
+On a 16k × 16k RGB test slide on a 2 × 10-core Xeon, measuring two images at
+full resolution took 35 s with the old 4 threads, and 10 s on 20 processes.
+
+The CSV is in long format, with one row per tile × image × stain:
+
+| Column | Meaning |
+|---|---|
+| `tile_id`, `row`, `col` | Tile identity (`r<row>_c<col>`) |
+| `y0_px` … `x1_px` | Tile bounds in reference pixels (end-exclusive; edge tiles may be partial) |
+| `y0_um` … `x1_um` | The same bounds in µm |
+| `tissue_fraction` | Fraction of the tile that is tissue in the reference (1 when *Tissue tiles only* is off) |
+| `image`, `stain`, `unit` | Which measurement. `unit` is `OD` or `raw` |
+| `mean_intensity` | Mean over the analysis pixels of the tile covered by that image. Empty if none |
+| `n_pixels` | Analysis pixels averaged |
+| `coverage` | Fraction of the tile that the image covers (below 1 past a section's edge) |
+
+Sessions save the stain choices and grid settings, and recreate the grid on
+load.
+
 ## Coordinate conventions
 
 - The napari world is the **reference image's full-resolution pixel grid**.

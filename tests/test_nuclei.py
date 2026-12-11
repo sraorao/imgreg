@@ -11,7 +11,7 @@ import pytest
 
 from imgreg.nuclei import (
     MIN_ENRICHMENT, _weighted_similarity, bracket_seed, detect_brightfield_nuclei,
-    detect_fluorescence_nuclei, fine_align, fit_nuclei_similarity, haematoxylin_od,
+    detect_fluorescence_nuclei, fine_align, fit_nuclei_similarity, haematoxylin_od, hed_od,
 )
 from imgreg.registration import (
     BRIGHTFIELD, FLUORESCENCE, RegImage, apply_affine, disagreement_px, flip_matrix,
@@ -194,6 +194,20 @@ def test_brightfield_detector_finds_the_nuclei_that_are_there():
     found = detect_brightfield_nuclei(_he((300, 400), CENTRES), pixel_size_um=0.2735)
     assert len(found) == len(CENTRES)
     assert np.allclose(_sorted(found), _sorted(CENTRES), atol=0.6)
+
+
+def test_hed_od_matches_skimage_rgb2hed():
+    from skimage.color import rgb2hed
+
+    rng = np.random.default_rng(5)
+    rgb8 = rng.integers(0, 256, (64, 80, 3), dtype=np.uint8)
+    want = rgb2hed(rgb8.astype(np.float64) / 255.0)
+    assert np.allclose(hed_od(rgb8), want, atol=1e-5)
+    assert np.allclose(hed_od(rgb8.astype(np.uint16) * 257), want, atol=1e-5)
+    as_float = rgb8.astype(np.float32) / 255
+    assert np.allclose(hed_od(as_float), want, atol=1e-5)
+    assert np.array_equal(as_float, rgb8.astype(np.float32) / 255)      # input untouched
+    assert hed_od(np.dstack([rgb8, rgb8[..., :1]])).shape == (64, 80, 3)   # RGBA
 
 
 def test_brightfield_detector_accepts_channel_first():

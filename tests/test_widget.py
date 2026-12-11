@@ -7,6 +7,7 @@ fine align, drag-to-adjust, affine / session / image export and restore.
 
 from __future__ import annotations
 
+import csv
 import os
 import time
 
@@ -20,6 +21,7 @@ pytestmark = pytest.mark.skipif(
 
 napari = pytest.importorskip("napari")
 
+from qtpy.QtCore import Qt  # noqa: E402
 from qtpy.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
 
 from imgreg.registration import apply_affine, disagreement_px, flip_matrix  # noqa: E402
@@ -95,6 +97,9 @@ def test_load_coarse_landmarks_and_files(widget, tmp_path, monkeypatch):
     assert len(ref.layers) == 2 and len(mov.layers) == 1
 
     # Coarse align the moving image.
+    # Not registered yet: listed under Measure, but greyed out.
+    top = widget.measure_tree.topLevelItem(1)
+    assert top.text(0).endswith("(not registered)") and not top.flags() & Qt.ItemFlag.ItemIsEnabled
     widget.image_list.setCurrentRow(1)
     assert widget.coarse_btn.isEnabled() and not widget.fine_btn.isEnabled()
     widget._on_coarse()
@@ -140,11 +145,91 @@ def test_load_coarse_landmarks_and_files(widget, tmp_path, monkeypatch):
     with tifffile.TiffFile(tmp_path / "moving_registered.ome.tif") as tif:
         assert tif.series[0].shape == ref.src.shape_yx + (3,)
 
+    # Grid over the tissue, per-tile stain means, CSV.
+    widget.tile_spin.setValue(40.0)                 # 100 reference px at 0.4 um/px
+    widget._on_create_grid()
+    _wait(lambda: not widget._busy)
+    grid = widget.grid
+    assert grid is not None, widget.status_label.text()
+    assert (grid.n_rows, grid.n_cols) == (6, 6) and 0 < grid.n_kept <= 36
+    assert {"Grid", "Grid tiles", "Grid IDs"} <= {layer.name for layer in widget.viewer.layers}
+
+    # One list of images, each with its stains; nothing is ticked to start with.
+    tree = widget.measure_tree
+    assert tree.topLevelItemCount() == 2
+    top_ref, top_mov = tree.topLevelItem(0), tree.topLevelItem(1)
+    assert top_ref.text(0) == f"★ {ref.name}" and top_mov.text(0) == mov.name
+    assert top_ref.checkState(0) == Qt.CheckState.Unchecked and not mov.chosen_stains()
+    widget._on_measure()
+    assert not widget._heatmaps and "Nothing to measure" in widget.status_label.text()
+    # Ticking an image ticks its usual stains; stains can also be ticked one by one.
+    top_mov.setCheckState(0, Qt.CheckState.Checked)
+    assert mov.stains == ["Haematoxylin", "Eosin"]
+    assert top_mov.checkState(0) == Qt.CheckState.PartiallyChecked
+    assert [top_ref.child(i).text(0) for i in range(2)] == ["CD3", "DAPI"]
+    top_ref.child(1).setCheckState(0, Qt.CheckState.Checked)
+    assert ref.stains == ["DAPI"] and top_ref.checkState(0) == Qt.CheckState.PartiallyChecked
+
+    # Measure: one heat-map layer per image and stain, the first one shown.
+    widget._on_measure()
+    _wait(lambda: not widget._busy)
+    keys = [(ref.name, "DAPI"), (mov.name, "Haematoxylin"), (mov.name, "Eosin")]
+    assert list(widget._heatmaps) == keys, widget.status_label.text()
+    heat = {k: hm.layer for k, hm in widget._heatmaps.items()}
+    names = [layer.name for layer in widget.viewer.layers]
+    for (name, stain), layer in heat.items():
+        assert layer.name == f"Heat map: {name} — {stain}" and layer in widget.viewer.layers
+        assert layer.data.shape == (6, 6, 4)
+        assert np.all(layer.data[~grid.keep][:, 3] == 0)     # tiles without tissue: clear
+        assert names.index(layer.name) < names.index("Grid")  # under the grid lines
+    assert [layer.visible for layer in heat.values()] == [True, False, False]
+    assert not widget._grid_layers[0].visible
+    assert widget.heat_title.text() == f"Heat map: {ref.name} — DAPI"
+
+    # Export CSV writes every heat map.
+    _save_to(monkeypatch, tmp_path / "grid.csv")
+    widget._on_export_csv()
+    with open(tmp_path / "grid.csv", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert {(r["image"], r["stain"]) for r in rows} == set(keys)
+    assert len(rows) == 3 * grid.n_kept
+    assert any(r["mean_intensity"] for r in rows if r["image"] == mov.name)
+
+    # Selecting a heat-map layer shows its scale and puts its values on the tile labels.
+    widget.viewer.layers.selection.active = heat[(mov.name, "Eosin")]
+    assert widget.heat_title.text() == f"Heat map: {mov.name} — Eosin"
+    assert widget.heat_range_label.text().endswith("OD")
+    by_tile = {r["tile_id"]: r["mean_intensity"] for r in rows
+               if r["image"] == mov.name and r["stain"] == "Eosin"}
+    ids = next(layer for layer in widget.viewer.layers if layer.name == "Grid IDs")
+    for tile, value in zip(ids.features["tile"], ids.features["value"]):
+        assert (by_tile[tile] == "" and np.isnan(value)) or \
+            float(by_tile[tile]) == pytest.approx(value, rel=1e-5)
+
+    # Measuring an image and stain again replaces its layer; the others stay.
+    top_ref.setCheckState(0, Qt.CheckState.Unchecked)
+    top_mov.child(1).setCheckState(0, Qt.CheckState.Unchecked)
+    assert ref.stains == [] and mov.stains == ["Haematoxylin"]
+    widget._on_measure()
+    _wait(lambda: not widget._busy)
+    assert list(widget._heatmaps) == [keys[0], keys[2], keys[1]]
+    assert heat[keys[1]] not in widget.viewer.layers
+    assert sum(layer.name.startswith("Heat map:") for layer in widget.viewer.layers) == 3
+    # Deleting heat-map layers drops them from the export; the grid tint returns.
+    for key in list(widget._heatmaps):
+        widget.viewer.layers.remove(widget._heatmaps[key].layer)
+    assert not widget._heatmaps and not widget.export_csv_btn.isEnabled()
+    assert widget._grid_layers[0].visible and widget.heat_title.text() == ""
+
     # Session round trip.
     _save_to(monkeypatch, tmp_path / "session.json")
     widget._on_save_session()
     widget.load_session_file(tmp_path / "session.json")
-    _wait(lambda: len(widget.entries) == 2 and not widget._busy)
+    _wait(lambda: len(widget.entries) == 2 and not widget._busy and widget.grid is not None)
+    assert widget.entries[0].stains == [] and widget.tile_spin.value() == 40.0
+    assert widget.entries[1].stains == ["Haematoxylin"]
+    assert widget.measure_tree.topLevelItem(1).checkState(0) == Qt.CheckState.PartiallyChecked
+    assert widget.grid.n_kept == grid.n_kept
     back = widget.entries[1]
     # The affine came back in through Load Landmarks, so that is its recorded source.
     assert back.flip_h and back.fine_source == "loaded"

@@ -234,12 +234,16 @@ def _filled_outline(mask, sigma=6):
     return filled
 
 
-def tissue_mask_brightfield(image_rgb):
-    """Tissue mask of an RGB brightfield image from HSV saturation (Otsu)."""
+def tissue_mask_brightfield(image_rgb, outline=True):
+    """Tissue mask of an RGB brightfield image from HSV saturation (Otsu).
+
+    ``outline=True`` keeps only the largest piece, filled; ``False`` keeps every
+    piece of tissue as thresholded.
+    """
     rgb = np.asarray(as_rgb_yxc(image_rgb))
     if rgb.ndim == 2:
         # Grayscale brightfield: tissue is darker than glass.
-        return extract_tissue_mask(255 - _normalise_u8(rgb), method="otsu", outline=True)
+        return extract_tissue_mask(255 - _normalise_u8(rgb), method="otsu", outline=outline)
     if rgb.shape[-1] not in (3, 4):
         raise ValueError(
             f"a brightfield tissue mask needs an RGB(A) image; got shape {rgb.shape}")
@@ -247,15 +251,15 @@ def tissue_mask_brightfield(image_rgb):
     if rgb.dtype != np.uint8:
         rgb = np.stack([_normalise_u8(rgb[..., i]) for i in range(3)], axis=-1)
     saturation = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)[:, :, 1]
-    return extract_tissue_mask(saturation, method="otsu", outline=True)
+    return extract_tissue_mask(saturation, method="otsu", outline=outline)
 
 
-def tissue_mask_fluorescence(image, channel_axis=None):
+def tissue_mask_fluorescence(image, channel_axis=None, outline=True):
     """Tissue mask of a fluorescence image: max projection, triangle threshold."""
     arr = np.asarray(image)
     if channel_axis is not None:
         arr = arr.max(axis=channel_axis)
-    return extract_tissue_mask(_normalise_u8(arr), method="triangle", outline=True)
+    return extract_tissue_mask(_normalise_u8(arr), method="triangle", outline=outline)
 
 
 def mask_area_scale(target_mask, source_mask, target_downsample=1.0, source_downsample=1.0):
@@ -307,12 +311,12 @@ def density_field(level, modality, channel_axis=None, channel=0):
     return nuclear_density_fluorescence(np.asarray(plane(level, channel_axis, channel)))
 
 
-def tissue_mask(level, modality, channel_axis=None):
+def tissue_mask(level, modality, channel_axis=None, outline=True):
     if modality == BRIGHTFIELD:
         arr = np.asarray(as_rgb_yxc(level, channel_axis) if channel_axis is not None
                          else level)
-        return tissue_mask_brightfield(arr)
-    return tissue_mask_fluorescence(level, channel_axis)
+        return tissue_mask_brightfield(arr, outline=outline)
+    return tissue_mask_fluorescence(level, channel_axis, outline=outline)
 
 
 # ─── Coarse alignment ────────────────────────────────────────────────────────

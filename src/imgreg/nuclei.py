@@ -123,14 +123,32 @@ def _full_scale(dtype) -> float:
     return float(np.iinfo(dtype).max) if np.issubdtype(dtype, np.integer) else 1.0
 
 
-def haematoxylin_od(rgb) -> np.ndarray:
-    """Haematoxylin optical density of an RGB tile (skimage ``rgb2hed``), float32."""
-    from skimage.color import rgb2hed
+def hed_od(rgb) -> np.ndarray:
+    """Haematoxylin, eosin and DAB optical density of an RGB tile, (Y, X, 3) float32.
+
+    Ruifrok & Johnston colour deconvolution: the formula and matrix of skimage
+    ``rgb2hed``, evaluated in float32 with OpenCV. That is several times faster,
+    releases the GIL, and uses no BLAS thread pool, so it parallelises cleanly.
+    Integer input is scaled by its dtype's full range, so uint8 and uint16 agree.
+    """
+    import cv2
+    from skimage.color import hed_from_rgb
 
     arr = np.asarray(rgb)[..., :3]
-    if not np.issubdtype(arr.dtype, np.floating):
-        arr = arr.astype(np.float32) / _full_scale(arr.dtype)
-    return rgb2hed(arr)[..., 0].astype(np.float32)
+    scale = 1.0 if np.issubdtype(arr.dtype, np.floating) else 1.0 / _full_scale(arr.dtype)
+    x = np.array(arr, dtype=np.float32, order="C", copy=True)   # modified in place below
+    if scale != 1.0:
+        x *= np.float32(scale)
+    np.maximum(x, np.float32(1e-6), out=x)
+    log = cv2.log(x.reshape(-1, 1, 3))
+    log *= np.float32(1.0 / np.log(1e-6))
+    out = cv2.transform(log, hed_from_rgb.T.astype(np.float32)).reshape(x.shape)
+    return np.maximum(out, 0, out=out)
+
+
+def haematoxylin_od(rgb) -> np.ndarray:
+    """Haematoxylin optical density of an RGB tile (skimage ``rgb2hed``), float32."""
+    return hed_od(rgb)[..., 0]
 
 
 def _parabolic(left, centre, right):
